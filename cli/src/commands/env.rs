@@ -19,8 +19,10 @@ use jj_lib::default_backend_factories::{
     default_backend_factories, default_working_copy_factories,
 };
 use jj_lib::fileset::FilesetAliasesMap;
-use jj_lib::git::GitSettings;
+use jj_lib::git::{self, GitSettings};
+use jj_lib::git_backend::GitRepoAtWorkdirError;
 use jj_lib::id_prefix::IdPrefixContext;
+use jj_lib::lock::FileLock;
 use jj_lib::op_walk;
 use jj_lib::ref_name::RemoteNameBuf;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
@@ -29,6 +31,7 @@ use jj_lib::revset::{
     RevsetParseContext, RevsetWorkspaceContext,
 };
 use jj_lib::settings::UserSettings;
+use jj_lib::transaction::Transaction;
 use jj_lib::ui_path::RepoPathUiConverter;
 use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, Workspace, WorkspaceLoaderFactory};
 
@@ -164,6 +167,83 @@ impl SpiceEnv {
     }
 
     /// Build a lightweight [`RevsetParseContext`] borrowing cached state.
+    /// Commit a transaction and synchronize the active workspace with its new state.
+    pub(crate) async fn commit_and_update_working_copy(
+        &mut self,
+        mut tx: Transaction,
+        description: &str,
+    ) -> Result<Arc<ReadonlyRepo>, Box<dyn std::error::Error>> {
+        let ws_name = self.workspace.workspace_name();
+        let old_commit = tx
+            .base_repo()
+            .view()
+            .get_wc_commit_id(ws_name)
+            .map(|id| tx.base_repo().store().get_commit(id))
+            .transpose()?;
+        let new_commit = tx
+            .repo()
+            .view()
+            .get_wc_commit_id(ws_name)
+            .map(|id| tx.repo().store().get_commit(id))
+            .transpose()?;
+
+        // Use the same lock as jj when exporting HEAD and publishing the operation.
+        let git_export = if self.is_colocated()? {
+            let lock = FileLock::lock(self.workspace.repo_path().join("git_import_export.lock"))?;
+            let warning = if let Some(commit) = &new_commit {
+                match git::reset_head(
+                    tx.repo_mut(),
+                    ws_name,
+                    self.workspace.workspace_root(),
+                    (old_commit.as_ref(), commit),
+                )
+                .await
+                {
+                    Ok(()) => None,
+                    Err(err @ git::GitResetHeadError::UpdateHeadRef(_)) => Some(err),
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                None
+            };
+            Some((lock, warning, git::export_refs(tx.repo_mut())?))
+        } else {
+            None
+        };
+
+        self.repo = tx.commit(description).await?;
+        if let Some(commit) = &new_commit {
+            jj_cli::cli_util::update_working_copy(
+                &self.repo,
+                &mut self.workspace,
+                old_commit.as_ref(),
+                commit,
+            )
+            .await?;
+        }
+        if let Some((lock, warning, stats)) = git_export {
+            drop(lock);
+            if let Some(err) = warning {
+                writeln!(self.ui.warning_default(), "{err}")?;
+            }
+            jj_cli::git_util::print_git_export_stats(&self.ui, &stats)?;
+        }
+        Ok(self.repo.clone())
+    }
+
+    fn is_colocated(&self) -> Result<bool, GitRepoAtWorkdirError> {
+        let Ok(backend) = git::get_git_backend(self.workspace.repo_loader().store()) else {
+            return Ok(false);
+        };
+        match backend.open_git_repo_at_workdir(self.workspace.workspace_root()) {
+            Ok(_) => Ok(true),
+            Err(
+                GitRepoAtWorkdirError::NotFound { .. } | GitRepoAtWorkdirError::Unrelated { .. },
+            ) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn revset_parse_context(&self) -> RevsetParseContext<'_> {
         let workspace_ctx = RevsetWorkspaceContext {
             path_converter: &self.path_converter,

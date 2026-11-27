@@ -54,7 +54,7 @@ enum BookmarkSyncError {
 /// The choice is persisted to the jj repo config so future runs skip the prompt.
 pub async fn run(
     args: &SyncArgs,
-    env: &SpiceEnv,
+    env: &mut SpiceEnv,
     trunk: &CommitId,
     head: &CommitId,
     trunk_name: &str,
@@ -97,7 +97,11 @@ pub async fn run(
     } else {
         repo_after_fetch
     };
-    let graph = BookmarkGraph::build_active_graph(active_repo.as_ref(), &trunk, &head)?;
+    let head = active_repo
+        .view()
+        .get_wc_commit_id(env.workspace.workspace_name())
+        .unwrap_or(&head);
+    let graph = BookmarkGraph::build_active_graph(active_repo.as_ref(), &trunk, head)?;
 
     let spice_store = SpiceStore::init_at(env.workspace.repo_path())?;
     let cr_store = ChangeRequestStore::new(&spice_store);
@@ -281,7 +285,7 @@ fn resolve_unmatched_remotes(
 /// Returns the committed repo snapshot so callers see the updated trunk
 /// position instead of the stale `env.repo`.
 async fn fetch_trunk(
-    env: &SpiceEnv,
+    env: &mut SpiceEnv,
     trunk_name: &str,
 ) -> Result<Arc<ReadonlyRepo>, Box<dyn std::error::Error>> {
     let remote_settings = env.settings.remote_settings()?;
@@ -312,7 +316,7 @@ async fn fetch_trunk(
     tx.repo_mut().rebase_descendants().await?;
 
     if tx.repo().has_changes() {
-        Ok(tx.commit("fetch trunk").await?)
+        env.commit_and_update_working_copy(tx, "fetch trunk").await
     } else {
         Ok(env.repo.clone())
     }
@@ -346,7 +350,7 @@ fn trunk_fetch_remotes<'a>(
 /// `env.repo`) so that the rebase sees the freshly-fetched trunk position.
 /// Returns the committed repo for downstream graph construction.
 async fn restack_graph(
-    env: &SpiceEnv,
+    env: &mut SpiceEnv,
     repo: &Arc<ReadonlyRepo>,
     root_bookmarks: &[String],
     trunk: &CommitId,
@@ -385,8 +389,11 @@ async fn restack_graph(
     let stats = move_commits(tx.repo_mut(), &loc, &RebaseOptions::default()).await?;
     tx.repo_mut().rebase_descendants().await?;
 
+    let repo = env
+        .commit_and_update_working_copy(tx, "restack bookmarks on trunk")
+        .await?;
     print_move_commits_stats(&env.ui, &stats)?;
-    Ok(tx.commit("restack bookmarks on trunk").await?)
+    Ok(repo)
 }
 
 /// Print details about the provided [`MoveCommitsStats`].
@@ -578,10 +585,16 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_trunk_honors_patterns_and_rebases_descendants_of_rewritten_trunk() {
+        for colocated in [true, false] {
+            fetch_rewritten_trunk(colocated).await;
+        }
+    }
+
+    async fn fetch_rewritten_trunk(colocated: bool) {
         let origin_path = tempfile::tempdir().unwrap();
         let local_path = tempfile::tempdir().unwrap();
         let origin = test_repo::init(origin_path.path(), true).await;
-        let local = test_repo::init(local_path.path(), false).await;
+        let mut local = test_repo::init(local_path.path(), colocated).await;
         let trunk = RefName::new("main");
         let origin_name = RemoteName::new("origin");
         let root = origin.repo.store().root_commit_id();
@@ -596,7 +609,7 @@ mod tests {
         let mut tx = local.repo.start_transaction();
         test_repo::add_origin(tx.repo_mut(), &origin);
         tx.commit("Add origin").await.unwrap();
-        let local = test_repo::open(local_path.path(), &[]);
+        local = test_repo::open(local_path.path(), &[]);
         let mut tx = local.repo.start_transaction();
         let import_options = load_git_import_options(
             &local.ui,
@@ -639,7 +652,16 @@ mod tests {
         let topic = RefName::new("topic");
         tx.repo_mut()
             .set_local_bookmark_target(topic, RefTarget::normal(child.id().clone()));
-        tx.commit("Build local stack").await.unwrap();
+        tx.repo_mut()
+            .set_wc_commit(
+                local.workspace.workspace_name().to_owned(),
+                child.id().clone(),
+            )
+            .unwrap();
+        local
+            .commit_and_update_working_copy(tx, "Build local stack")
+            .await
+            .unwrap();
 
         let mut tx = origin_repo.start_transaction();
         let rewritten = tx
@@ -658,21 +680,21 @@ mod tests {
         git::export_refs(tx.repo_mut()).unwrap();
         tx.commit("Rewrite trunk").await.unwrap();
 
-        let excluded = test_repo::open(
+        let mut excluded = test_repo::open(
             local_path.path(),
             &["remotes.origin.fetch-bookmarks='~main'"],
         );
-        let repo = fetch_trunk(&excluded, trunk.as_str()).await.unwrap();
+        let repo = fetch_trunk(&mut excluded, trunk.as_str()).await.unwrap();
         assert_eq!(
             repo.view().get_local_bookmark(trunk).as_normal(),
             Some(first.id())
         );
 
-        let included = test_repo::open(
+        let mut included = test_repo::open(
             local_path.path(),
             &["remotes.origin.fetch-bookmarks='main | side'"],
         );
-        let repo = fetch_trunk(&included, trunk.as_str()).await.unwrap();
+        let repo = fetch_trunk(&mut included, trunk.as_str()).await.unwrap();
         assert_eq!(
             repo.view().get_local_bookmark(trunk).as_normal(),
             Some(rewritten.id())
@@ -687,6 +709,24 @@ mod tests {
         let rebased = repo.store().get_commit(tip).unwrap();
         assert_eq!(rebased.change_id(), child.change_id());
         assert_eq!(rebased.parent_ids(), [rewritten.id().clone()]);
+        assert_eq!(
+            repo.view()
+                .get_wc_commit_id(included.workspace.workspace_name()),
+            Some(tip)
+        );
+        assert_eq!(
+            included.workspace.working_copy().operation_id(),
+            repo.op_id()
+        );
+        if colocated {
+            use jj_lib::object_id::ObjectId as _;
+
+            let git_repo = git::get_git_repo(repo.store()).unwrap();
+            assert_eq!(
+                git_repo.head_id().unwrap().to_string(),
+                rewritten.id().hex()
+            );
+        }
     }
 
     #[test]
@@ -754,7 +794,7 @@ mod tests {
             .await
             .unwrap();
 
-        let repo = restack_graph(&env, &repo, &["topic".to_owned()], trunk.id())
+        let repo = restack_graph(&mut env, &repo, &["topic".to_owned()], trunk.id())
             .await
             .unwrap();
         let wc_id = repo
@@ -764,11 +804,14 @@ mod tests {
         let rebased = repo.store().get_commit(wc_id).unwrap();
         assert_eq!(rebased.change_id(), topic.change_id());
         assert_eq!(rebased.parent_ids(), [trunk.id().clone()]);
+        assert_eq!(
+            std::fs::read(path.path().join("trunk-file")).unwrap(),
+            b"new trunk content"
+        );
         test_repo::is_fresh(&env, &repo, &rebased).await
     }
 
     #[tokio::test]
-    #[ignore = "Blocked by PR #87: restack does not update the on-disk working copy"]
     async fn restack_working_copy_freshness() {
         let colocated = restack_working_copy(true).await;
         let internal_git = restack_working_copy(false).await;
