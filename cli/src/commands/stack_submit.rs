@@ -8,6 +8,7 @@ use jj_cli::description_util::TextEditor;
 use jj_cli::git_util::{GitSubprocessUi, print_push_stats};
 use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
+use jj_lib::config::StackedConfig;
 use jj_lib::git::{self, GitPushOptions, GitPushRefTargets};
 use jj_lib::merge::Diff;
 use jj_lib::object_id::ObjectId;
@@ -52,6 +53,14 @@ enum ResolvedBaseBookmark {
     NeedUserInput,
 }
 
+fn resolve_auto_accept(flag: Option<bool>, config: &StackedConfig) -> bool {
+    flag.unwrap_or_else(|| {
+        config
+            .get::<bool>(["spice", "auto-accept-changes"])
+            .unwrap_or(false)
+    })
+}
+
 /// Create change requests for each bookmark in the current stack (trunk..@).
 ///
 /// `source_repo` identifies the fork repository for cross-repo PRs; it is
@@ -72,10 +81,7 @@ pub async fn run(
     let text_editor = TextEditor::from_settings(&env.settings)?;
     let mut state = cr_store.load()?;
 
-    let auto_accept = env
-        .config()
-        .get(["spice", "auto-accept-changes"])
-        .unwrap_or(args.auto_accept);
+    let auto_accept = resolve_auto_accept(args.auto_accept, env.config());
 
     // Auto-clean: when enabled, inactive (closed/merged) CRs discovered in
     // local state are automatically removed so a fresh CR can be created.
@@ -165,12 +171,9 @@ pub async fn run(
         let title = prompt_title(&env.ui, &suggested_title)?;
         let description =
             text_editor.edit_str(&suggested_body, Some(".md"), std::num::NonZeroU32::MIN)?;
-        let is_draft = if args.draft {
-            true
-        } else if args.no_draft {
-            false
-        } else {
-            env.ui.prompt_yes_no("Draft?", Some(false))?
+        let is_draft = match args.draft {
+            Some(draft) => draft,
+            None => env.ui.prompt_yes_no("Draft?", Some(false))?,
         };
 
         let params = CreateParams {
@@ -842,6 +845,7 @@ mod tests {
     use jj_lib::backend::{
         ChangeId, Commit, CommitId, MillisSinceEpoch, SecureSig, Signature, Timestamp, TreeId,
     };
+    use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
     use jj_lib::merge::Diff;
     use jj_lib::merge::Merge;
     use jj_lib::ref_name::RefNameBuf;
@@ -851,9 +855,29 @@ mod tests {
     use jj_spice_lib::protos::change_request::{ForgeMeta, GitHubMeta};
 
     use super::remap_push_targets;
-    use super::{ResolvedBaseBookmark, resolve_base_bookmark};
+    use super::{ResolvedBaseBookmark, resolve_auto_accept, resolve_base_bookmark};
 
     use crate::commands::env::test_repo;
+
+    #[test]
+    fn explicit_auto_accept_overrides_config() {
+        for (setting, default) in [("", false), ("false", false), ("true", true)] {
+            let mut config = StackedConfig::with_defaults();
+            if !setting.is_empty() {
+                config.add_layer(
+                    ConfigLayer::parse(
+                        ConfigSource::CommandArg,
+                        &format!("spice.auto-accept-changes = {setting}"),
+                    )
+                    .unwrap(),
+                );
+            }
+
+            assert_eq!(resolve_auto_accept(None, &config), default);
+            assert!(resolve_auto_accept(Some(true), &config));
+            assert!(!resolve_auto_accept(Some(false), &config));
+        }
+    }
 
     async fn sign_and_push(colocated: bool) -> bool {
         use jj_lib::op_store::RefTarget;

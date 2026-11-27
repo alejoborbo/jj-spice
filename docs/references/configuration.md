@@ -40,10 +40,11 @@ output = "classic"
 When `true`, untracked changes are pushed automatically during `stack submit`
 without prompting.
 
-When unset or `false`, the user is prompted before pushing.
+If you omit `--auto-accept` and the setting is `false` or unset, `stack submit`
+prompts before pushing untracked changes.
 
-Equivalent to passing `--auto-accept` on the command line. The config value
-takes precedence over the flag when set.
+`--auto-accept` and `--auto-accept=true` skip the prompt. `--auto-accept=false`
+requires confirmation. These options override the setting.
 
 ```toml
 [spice]

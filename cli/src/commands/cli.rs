@@ -121,7 +121,7 @@ pub struct LogArgs {
 #[derive(Args, Clone, Debug)]
 #[command(after_long_help = config_after_help(&[
     ("spice.auto-accept-changes", "Skip the push-confirmation prompt (bool, default: false).\n\
-                                   Equivalent to --auto-accept."),
+                                   An explicit --auto-accept value overrides this setting."),
     ("spice.auto-clean",          "Remove closed CRs from tracking automatically (bool, default: true)."),
 ]))]
 pub struct SubmitArgs {
@@ -133,29 +133,34 @@ pub struct SubmitArgs {
     /// By default, jj-spice will only track change requests that are open, or in draft.
     #[arg(long, default_value_t = false)]
     pub allow_inactive: bool,
-    /// Auto accepts pushing untracked changes.
+    /// Skip confirmation before pushing untracked changes.
     ///
-    /// By default, the user will be prompted if some changes are untracked.
-    /// If the --auto-accept flag is passed, untracked changes will be automatically pushed.
-    ///
-    /// [config: `spice.auto-accept-changes`]
-    #[arg(long)]
-    pub auto_accept: bool,
+    /// Use --auto-accept or --auto-accept=true to skip confirmation.
+    /// Use --auto-accept=false to require confirmation.
+    /// If omitted, use the spice.auto-accept-changes setting (default: false).
+    #[arg(
+        long,
+        num_args(0..=1),
+        require_equals = true,
+        default_missing_value = "true",
+    )]
+    pub auto_accept: Option<bool>,
     /// Auto track bookmarks
     ///
     /// When a bookmark has no remote, allow them to be tracked directly when submitting changes.
     #[arg(long)]
     pub auto_track_bookmarks: bool,
-    /// Set the change request in draft state.
+    /// Set the draft status of new change requests.
     ///
-    /// By default, the user is prompt to choose the CR state.
-    #[arg(long, conflicts_with = "no_draft")]
-    pub draft: bool,
-    /// Set the change request in non-draft state.
-    ///
-    /// By default, the user is prompt to choose the CR state.
-    #[arg(long, conflicts_with = "draft")]
-    pub no_draft: bool,
+    /// Use --draft or --draft=true for draft, or --draft=false for non-draft.
+    /// If omitted, prompt for the draft status.
+    #[arg(
+        long,
+        num_args(0..=1),
+        require_equals = true,
+        default_missing_value = "true",
+    )]
+    pub draft: Option<bool>,
 }
 
 /// Arguments for `jj-spice stack sync`.
@@ -347,6 +352,40 @@ mod tests {
                 command: StackCommand::Submit(_)
             })
         ));
+    }
+
+    #[test]
+    fn parse_submit_boolean_flags() {
+        let command = ["jj-spice", "stack", "submit"];
+        for (flags, expected) in [
+            (&[][..], None),
+            (&["--auto-accept", "--draft"][..], Some(true)),
+            (&["--auto-accept=true", "--draft=true"][..], Some(true)),
+            (&["--auto-accept=false", "--draft=false"][..], Some(false)),
+        ] {
+            let cli =
+                Cli::try_parse_from(command.into_iter().chain(flags.iter().copied())).unwrap();
+            let SpiceCommand::Stack(StackArgs {
+                command: StackCommand::Submit(args),
+            }) = cli.command
+            else {
+                panic!("expected Submit");
+            };
+            assert_eq!(args.auto_accept, expected, "{flags:?}");
+            assert_eq!(args.draft, expected, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn reject_unsupported_submit_boolean_syntax() {
+        let command = ["jj-spice", "stack", "submit"];
+        for flags in [
+            &["--no-draft"][..],
+            &["--auto-accept", "false"][..],
+            &["--draft", "false"][..],
+        ] {
+            assert!(Cli::try_parse_from(command.into_iter().chain(flags.iter().copied())).is_err());
+        }
     }
 
     #[test]
