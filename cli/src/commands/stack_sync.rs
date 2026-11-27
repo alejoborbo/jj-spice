@@ -3,13 +3,17 @@ use std::io::Write;
 use std::sync::Arc;
 
 use futures::TryStreamExt as _;
-use jj_cli::git_util::{GitSubprocessUi, load_git_import_options};
+use jj_cli::git_util::{GitSubprocessUi, load_git_import_options, print_push_stats};
 use jj_cli::revset_util::parse_remote_fetch_bookmarks;
 use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
 use jj_lib::config::{ConfigFile, ConfigSource};
-use jj_lib::git::{GitFetch, GitFetchRefExpression, REMOTE_NAME_FOR_LOCAL_GIT_REPO};
-use jj_lib::ref_name::{RefName, RemoteName};
+use jj_lib::git::{
+    self, GitFetch, GitFetchRefExpression, GitPushOptions, GitPushRefTargets,
+    REMOTE_NAME_FOR_LOCAL_GIT_REPO,
+};
+use jj_lib::ref_name::{RefName, RemoteName, RemoteRefSymbol};
+use jj_lib::refs::{LocalAndRemoteRef, RefPushAction, classify_ref_push_action};
 use jj_lib::repo::{ReadonlyRepo, Repo};
 use jj_lib::revset::ResolvedRevsetExpression;
 use jj_lib::rewrite::{
@@ -59,18 +63,9 @@ pub async fn run(
     head: &CommitId,
     trunk_name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let DetectionResult {
-        mut forges,
-        unmatched,
-    } = detect_forges(env.repo.store(), env.config())?;
-
-    // Prompt for unmatched remotes (grouped by hostname).
-    resolve_unmatched_remotes(env, &unmatched, &mut forges)?;
-
-    // Fetch the latest remote changes for the trunk branch.
-    // The returned repo reflects the fetched state so subsequent operations
-    // see the up-to-date trunk.
-    let repo_after_fetch = fetch_trunk(env, trunk_name).await?;
+    let forges = detect_sync_forges(env)?;
+    let repo_after_fetch =
+        sync_trunk(env, &forges, trunk_name, sync_fork_enabled(args, env)).await?;
     let head = repo_after_fetch
         .view()
         .get_wc_commit_id(env.workspace.workspace_name())
@@ -192,6 +187,17 @@ async fn auto_clean_entries(
     )?;
 
     Ok(())
+}
+
+fn detect_sync_forges(
+    env: &SpiceEnv,
+) -> Result<HashMap<String, Box<dyn Forge>>, Box<dyn std::error::Error>> {
+    let DetectionResult {
+        mut forges,
+        unmatched,
+    } = detect_forges(env.repo.store(), env.config())?;
+    resolve_unmatched_remotes(env, &unmatched, &mut forges)?;
+    Ok(forges)
 }
 
 /// Prompt the user once per unique hostname and construct forge clients for
@@ -338,6 +344,158 @@ fn trunk_fetch_remotes<'a>(
         }
     }
     Ok(remotes)
+}
+
+fn sync_fork_enabled(args: &SyncArgs, env: &SpiceEnv) -> bool {
+    args.sync_fork
+        .or_else(|| env.config().get::<bool>(["spice", "sync-fork"]).ok())
+        .unwrap_or_default()
+}
+
+async fn sync_trunk(
+    env: &SpiceEnv,
+    forges: &HashMap<String, Box<dyn Forge>>,
+    trunk_name: &str,
+    sync_fork_enabled: bool,
+) -> Result<Arc<ReadonlyRepo>, Box<dyn std::error::Error>> {
+    let fork_synced = sync_fork_enabled && sync_fork_server_side(env, forges, trunk_name).await?;
+    let repo = fetch_trunk(env, trunk_name).await?;
+    if sync_fork_enabled && !fork_synced && env.is_fork_mode() {
+        push_trunk_to_fork(env, repo, trunk_name).await
+    } else {
+        Ok(repo)
+    }
+}
+
+/// Try to sync the fork's trunk branch via the forge API (server-side).
+///
+/// In fork mode, the forge attached to the push remote (the fork) is asked
+/// to fast-forward its branch to match upstream. Returns `true` when the
+/// server-side sync succeeded (or the branch was already up-to-date),
+/// `false` when no forge was found for the push remote or the forge does
+/// not support server-side syncing.
+async fn sync_fork_server_side(
+    env: &SpiceEnv,
+    forges: &HashMap<String, Box<dyn Forge>>,
+    trunk_name: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if !env.is_fork_mode() {
+        return Ok(false);
+    }
+
+    let push_remote = env.get_default_remote();
+    let fork_forge = match forges.get(push_remote.as_str()) {
+        Some(f) => f,
+        None => return Ok(false),
+    };
+
+    match fork_forge.sync_fork(trunk_name).await {
+        Ok(true) => {
+            writeln!(
+                env.ui.status(),
+                "Fork synced with upstream (server-side, {})",
+                push_remote.as_str(),
+            )?;
+            Ok(true)
+        }
+        Ok(false) => {
+            // Forge does not support server-side sync — caller will fall back.
+            Ok(false)
+        }
+        Err(e) => {
+            writeln!(
+                env.ui.warning_default(),
+                "Could not sync fork via API: {e} (will try a fast-forward push)"
+            )?;
+            Ok(false)
+        }
+    }
+}
+
+/// Build a fast-forward update using upstream trunk instead of local trunk.
+async fn fork_trunk_push_targets(
+    env: &SpiceEnv,
+    repo: &ReadonlyRepo,
+    upstream: RemoteRefSymbol<'_>,
+    push_remote: &RemoteName,
+) -> Result<Option<GitPushRefTargets>, Box<dyn std::error::Error>> {
+    let settings = env.settings.remote_settings()?;
+    let ref_name = upstream.name;
+    let trunk_name = ref_name.as_str();
+    let upstream_target = &repo.view().get_remote_bookmark(upstream).target;
+    let fetched_upstream =
+        trunk_fetch_remotes(env, trunk_name, &settings)?.contains(&upstream.remote);
+    let Some(after) = upstream_target.as_normal().filter(|_| fetched_upstream) else {
+        writeln!(
+            env.ui.warning_default(),
+            "No fresh upstream target for {trunk_name}; fork unchanged"
+        )?;
+        return Ok(None);
+    };
+
+    let remote_ref = repo
+        .view()
+        .get_remote_bookmark(ref_name.to_remote_symbol(push_remote));
+    let RefPushAction::Update(update) = classify_ref_push_action(LocalAndRemoteRef {
+        local_target: upstream_target,
+        remote_ref,
+    }) else {
+        return Ok(None);
+    };
+    // Push classification checks ref state, not commit ancestry.
+    if let Some(before) = &update.before
+        && !repo.index().is_ancestor(before, after).await?
+    {
+        writeln!(
+            env.ui.warning_default(),
+            "Cannot fast-forward fork bookmark {trunk_name}; fork unchanged"
+        )?;
+        return Ok(None);
+    }
+
+    Ok(Some(GitPushRefTargets {
+        bookmarks: vec![(ref_name.to_owned(), update)],
+        tags: Vec::new(),
+    }))
+}
+
+async fn push_trunk_to_fork(
+    env: &SpiceEnv,
+    repo: Arc<ReadonlyRepo>,
+    trunk_name: &str,
+) -> Result<Arc<ReadonlyRepo>, Box<dyn std::error::Error>> {
+    let Some(upstream) = env.get_upstream_remote() else {
+        return Ok(repo);
+    };
+    let push_remote = env.get_default_remote();
+    let source = RefName::new(trunk_name).to_remote_symbol(&upstream);
+    let Some(targets) = fork_trunk_push_targets(env, &repo, source, &push_remote).await? else {
+        return Ok(repo);
+    };
+    let mut tx = repo.start_transaction();
+    let stats = git::push_refs(
+        tx.repo_mut(),
+        env.git_settings.to_subprocess_options(),
+        &push_remote,
+        &targets,
+        &mut GitSubprocessUi::new(&env.ui),
+        &GitPushOptions::default(),
+    )?;
+    print_push_stats(&env.ui, &stats)?;
+    let remote = push_remote.as_str();
+    if !stats.all_ok() {
+        writeln!(
+            env.ui.warning_default(),
+            "Failed to push {trunk_name} to {remote}; fork may be out of date"
+        )?;
+        return Ok(repo);
+    }
+    let repo = tx.commit(format!("push {trunk_name} to {remote}")).await?;
+    writeln!(
+        env.ui.status(),
+        "Fork synced with upstream (pushed {trunk_name} to {remote})"
+    )?;
+    Ok(repo)
 }
 
 /// Restack the bookmark graph on top of the trunk branch.
@@ -569,6 +727,7 @@ async fn sync_bookmark(
 #[cfg(test)]
 mod tests {
     use jj_lib::git;
+    use jj_lib::object_id::ObjectId as _;
     use jj_lib::op_store::RefTarget;
     use jj_spice_lib::protos::change_request::forge_meta::Forge as ForgeOneof;
     use jj_spice_lib::protos::change_request::{ForgeMeta, GitHubMeta};
@@ -687,6 +846,163 @@ mod tests {
         let rebased = repo.store().get_commit(tip).unwrap();
         assert_eq!(rebased.change_id(), child.change_id());
         assert_eq!(rebased.parent_ids(), [rewritten.id().clone()]);
+    }
+
+    async fn export_trunk(repo: &Arc<ReadonlyRepo>, parent: &CommitId, message: &str) -> CommitId {
+        let mut tx = repo.start_transaction();
+        let commit = test_repo::commit(tx.repo_mut(), parent, message).await;
+        tx.repo_mut().set_local_bookmark_target(
+            RefName::new("main"),
+            RefTarget::normal(commit.id().clone()),
+        );
+        git::export_refs(tx.repo_mut()).unwrap();
+        tx.commit(message).await.unwrap();
+        commit.id().clone()
+    }
+
+    #[tokio::test]
+    async fn fork_sync_pushes_only_fresh_upstream_trunk_and_returns_updated_view() {
+        let fork_dir = tempfile::tempdir().unwrap();
+        let upstream_dir = tempfile::tempdir().unwrap();
+        let local_dir = tempfile::tempdir().unwrap();
+        let fork = test_repo::init(fork_dir.path(), false).await;
+        let upstream = test_repo::init(upstream_dir.path(), false).await;
+        let local = test_repo::init(local_dir.path(), false).await;
+        let trunk = RefName::new("main");
+        let origin = trunk.to_remote_symbol(RemoteName::new("origin"));
+        let upstream_symbol = trunk.to_remote_symbol(RemoteName::new("upstream"));
+        let fork_initial =
+            export_trunk(&fork.repo, fork.repo.store().root_commit_id(), "First").await;
+
+        let mut tx = local.repo.start_transaction();
+        test_repo::add_origin(tx.repo_mut(), &fork);
+        tx.commit("Add fork remote").await.unwrap();
+        let local = test_repo::open(local_dir.path(), &[]);
+        let mut tx = local.repo.start_transaction();
+        let upstream_git = git::get_git_repo(upstream.repo.store()).unwrap();
+        git::add_remote(
+            tx.repo_mut(),
+            upstream_symbol.remote,
+            upstream_git.git_dir().to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        tx.commit("Add upstream remote").await.unwrap();
+        let local = test_repo::open(local_dir.path(), &[]);
+        assert!(local.is_fork_mode());
+        let mut tx = local.repo.start_transaction();
+        let options = load_git_import_options(
+            &local.ui,
+            &local.git_settings,
+            &local.settings.remote_settings().unwrap(),
+        )
+        .unwrap();
+        let mut fetch = GitFetch::new(
+            tx.repo_mut(),
+            local.git_settings.to_subprocess_options(),
+            &options,
+        )
+        .unwrap();
+        fetch
+            .fetch(
+                origin.remote,
+                &GitFetchRefExpression {
+                    bookmark: StringExpression::Pattern(Box::new(StringPattern::Exact(
+                        "main".into(),
+                    ))),
+                    tag: StringExpression::none(),
+                },
+                &mut GitSubprocessUi::new(&local.ui),
+                None,
+            )
+            .unwrap();
+        fetch.import_refs().await.unwrap();
+        tx.repo_mut().track_remote_bookmark(origin).await.unwrap();
+        let repo = tx.commit("Track fork trunk").await.unwrap();
+
+        let mut tx = repo.start_transaction();
+        let next = test_repo::commit(tx.repo_mut(), &fork_initial, "Upstream advance").await;
+        let local_only = test_repo::commit(tx.repo_mut(), next.id(), "Local-only trunk").await;
+        tx.repo_mut()
+            .set_local_bookmark_target(trunk, RefTarget::normal(local_only.id().clone()));
+        let stats = git::push_refs(
+            tx.repo_mut(),
+            local.git_settings.to_subprocess_options(),
+            upstream_symbol.remote,
+            &GitPushRefTargets {
+                bookmarks: vec![(
+                    trunk.to_owned(),
+                    jj_lib::merge::Diff::new(None, Some(next.id().clone())),
+                )],
+                tags: Vec::new(),
+            },
+            &mut GitSubprocessUi::new(&local.ui),
+            &GitPushOptions::default(),
+        )
+        .unwrap();
+        assert!(stats.all_ok(), "failed to seed upstream: {stats:?}");
+        tx.commit("Advance upstream and local trunk").await.unwrap();
+
+        let forges = HashMap::new();
+        let fork_target = |repo: &ReadonlyRepo| {
+            repo.view()
+                .get_remote_bookmark(origin)
+                .target
+                .as_normal()
+                .cloned()
+        };
+        let local = test_repo::open(local_dir.path(), &[]);
+        let repo = sync_trunk(&local, &forges, "main", false).await.unwrap();
+        assert_eq!(fork_target(&repo), Some(fork_initial.clone()));
+        let excluded = test_repo::open(
+            local_dir.path(),
+            &["remotes.upstream.fetch-bookmarks='~main'"],
+        );
+        let repo = sync_trunk(&excluded, &forges, "main", true).await.unwrap();
+        assert_eq!(fork_target(&repo), Some(fork_initial.clone()));
+        let non_fork = test_repo::open(local_dir.path(), &["spice.upstream-remote='origin'"]);
+        let repo = sync_trunk(&non_fork, &forges, "main", true).await.unwrap();
+        assert_eq!(fork_target(&repo), Some(fork_initial));
+
+        let local = test_repo::open(local_dir.path(), &[]);
+        let repo = sync_trunk(&local, &forges, "main", true).await.unwrap();
+        assert_eq!(fork_target(&repo), Some(next.id().clone()));
+        assert_eq!(
+            repo.view().get_local_bookmark(trunk).as_normal(),
+            Some(local_only.id())
+        );
+
+        let fork_git = git::get_git_repo(fork.repo.store()).unwrap();
+        assert_eq!(
+            fork_git
+                .find_reference("refs/heads/main")
+                .unwrap()
+                .id()
+                .to_string(),
+            next.id().hex()
+        );
+        let fork = test_repo::open(fork_dir.path(), &[]);
+        let mut tx = fork.repo.start_transaction();
+        let options = load_git_import_options(
+            &fork.ui,
+            &fork.git_settings,
+            &fork.settings.remote_settings().unwrap(),
+        )
+        .unwrap();
+        git::import_refs(tx.repo_mut(), &options).await.unwrap();
+        let fork_repo = tx.commit("Import fork trunk").await.unwrap();
+        let ahead = export_trunk(&fork_repo, next.id(), "Fork-only advance").await;
+        let local = test_repo::open(local_dir.path(), &[]);
+        let repo = sync_trunk(&local, &forges, "main", true).await.unwrap();
+        assert_eq!(fork_target(&repo), Some(ahead.clone()));
+        assert_eq!(
+            fork_git
+                .find_reference("refs/heads/main")
+                .unwrap()
+                .id()
+                .to_string(),
+            ahead.hex()
+        );
     }
 
     #[test]
