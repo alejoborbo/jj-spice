@@ -6,80 +6,19 @@ use jj_cli::cli_util::RevisionArg;
 use jj_cli::formatter::Formatter;
 use jj_cli::graphlog::{GraphStyle, get_graphlog};
 use jj_lib::backend::CommitId;
-use jj_lib::config::{ConfigLayer, ConfigSource};
 use jj_lib::graph::GraphEdge;
 use jj_lib::repo::Repo;
 
 use crate::commands::env::{OutputMode, SpiceEnv};
+use crate::commands::format::{
+    build_formatter_factory, format_meta_id, render_status_pill, write_hyperlink,
+};
 use jj_spice_lib::bookmark::graph::{BookmarkGraph, BookmarkNode};
 use jj_spice_lib::bookmark::resolve_commit_id;
 use jj_spice_lib::forge::detect::{DetectionResult, detect_forges};
-use jj_spice_lib::forge::{ChangeRequest, ChangeStatus, Forge};
-use jj_spice_lib::protos::change_request::ForgeMeta;
-use jj_spice_lib::protos::change_request::forge_meta::Forge as ForgeOneof;
+use jj_spice_lib::forge::{ChangeRequest, Forge};
 use jj_spice_lib::store::SpiceStore;
 use jj_spice_lib::store::change_request::ChangeRequestStore;
-
-/// Default color rules for `stack log` output (modern mode).
-///
-/// Injected at [`ConfigSource::Default`] priority so users can override
-/// any of these in their own jj config under `[colors]`.
-///
-/// Modern mode uses Powerline pill caps with background-colored inner text,
-/// requiring the separate `"cap"` sub-label for the glyph transitions.
-const SPICE_COLOR_DEFAULTS_MODERN: &str = r##"
-[colors]
-"spice bookmark" = "magenta"
-"spice cr_id" = { fg = "yellow" }
-"spice cr_title" = { fg = "default" }
-"spice url" = { fg = "bright blue", underline = true }
-"spice trunk" = "cyan"
-"spice no_cr" = { fg = "bright black" }
-"spice status_open" = { fg = "#ffffff", bg = "#238636", bold = false }
-"spice status_open cap" = { fg = "#238636", bg = "default", bold = false }
-"spice status_draft" = { fg = "#ffffff", bg = "#555555", bold = false }
-"spice status_draft cap" = { fg = "#555555", bg = "default", bold = false }
-"spice status_closed" = { fg = "#ffffff", bg = "#DA3743", bold = false }
-"spice status_closed cap" = { fg = "#DA3743", bg = "default", bold = false }
-"spice status_merged" = { fg = "#ffffff", bg = "#A371F7", bold = false }
-"spice status_merged cap" = { fg = "#A371F7", bg = "default", bold = false }
-"spice status_unknown" = { fg = "#ffffff", bg = "bright black", bold = false }
-"spice status_unknown cap" = { fg = "bright black", bg = "default", bold = false }
-"spice current" = { fg = "green", bold = true }
-"spice nearby" = { fg = "green", bold = true }
-"spice rebase_warning" = { fg = "yellow", bold = true }
-"##;
-
-/// Default color rules for `stack log` output (classic mode).
-///
-/// Classic mode renders status as `[Open]` with foreground-only coloring,
-/// so no `"cap"` sub-label or background colors are needed.
-const SPICE_COLOR_DEFAULTS_CLASSIC: &str = r##"
-[colors]
-"spice bookmark" = "magenta"
-"spice cr_id" = { fg = "yellow" }
-"spice cr_title" = { fg = "default" }
-"spice url" = { fg = "bright blue", underline = true }
-"spice trunk" = "cyan"
-"spice no_cr" = { fg = "bright black" }
-"spice status_open" = { fg = "#238636", bold = true }
-"spice status_draft" = { fg = "#555555", bold = true }
-"spice status_closed" = { fg = "#DA3743", bold = true }
-"spice status_merged" = { fg = "#A371F7", bold = true }
-"spice status_unknown" = { fg = "bright black", bold = true }
-"spice current" = { fg = "green", bold = true }
-"spice nearby" = { fg = "green", bold = true }
-"spice rebase_warning" = { fg = "yellow", bold = true }
-"##;
-
-/// Left cap of a pill-shaped status badge (Powerline rounded glyph, modern mode).
-const PILL_LEFT_MODERN: &str = "\u{e0b6}";
-/// Right cap of a pill-shaped status badge (Powerline rounded glyph, modern mode).
-const PILL_RIGHT_MODERN: &str = "\u{e0b4}";
-/// Left bracket for status badge (classic mode).
-const PILL_LEFT_CLASSIC: &str = "[";
-/// Right bracket for status badge (classic mode).
-const PILL_RIGHT_CLASSIC: &str = "]";
 
 /// Node symbol used for every bookmark in the graph.
 const NODE_SYMBOL: &str = "\u{25cb}";
@@ -383,12 +322,7 @@ fn render_graph(
         .unwrap_or_default();
     // Build a formatter factory that includes spice color defaults.
     // Respects --color=never by falling back to plain text.
-    let factory = if env.ui.color() {
-        let config = inject_color_defaults(env, mode)?;
-        jj_cli::formatter::FormatterFactory::color(&config, false)?
-    } else {
-        jj_cli::formatter::FormatterFactory::plain_text()
-    };
+    let factory = build_formatter_factory(env)?;
 
     let graph_style = GraphStyle::from_settings(&env.settings).unwrap_or(GraphStyle::Curved);
 
@@ -446,25 +380,6 @@ fn render_graph(
     stdout.write_all(&stdout_buf)?;
     stdout.flush()?;
     Ok(())
-}
-
-/// Build a config stack with spice color defaults injected.
-///
-/// The defaults are added at [`ConfigSource::Default`] priority so any
-/// user-defined `[colors]` rules take precedence. The set of defaults
-/// depends on the active [`OutputMode`].
-fn inject_color_defaults(
-    env: &SpiceEnv,
-    mode: OutputMode,
-) -> Result<jj_lib::config::StackedConfig, Box<dyn std::error::Error>> {
-    let mut config = env.config().clone();
-    let defaults = match mode {
-        OutputMode::Modern => SPICE_COLOR_DEFAULTS_MODERN,
-        OutputMode::Classic => SPICE_COLOR_DEFAULTS_CLASSIC,
-    };
-    let layer = ConfigLayer::parse(ConfigSource::Default, defaults)?;
-    config.add_layer(layer);
-    Ok(config)
 }
 
 /// Render a colored node symbol for the graphlog.
@@ -596,109 +511,17 @@ fn render_trunk_text(fmt: &mut dyn Formatter, trunk_name: &str) -> std::io::Resu
     Ok(())
 }
 
-/// Write a hyperlink to the formatter.
-///
-/// In **modern** color mode, emits OSC 8 terminal hyperlinks
-/// (`ESC]8;;URL ST <visible_text> ESC]8;; ST`) that modern terminals
-/// render as clickable links. The visible text is styled with the `"url"`
-/// label.
-///
-/// In **classic** mode (or plain-text mode), writes the visible text
-/// followed by the URL in parentheses as a readable fallback.
-fn write_hyperlink(
-    fmt: &mut dyn Formatter,
-    url: &str,
-    text: &str,
-    mode: OutputMode,
-) -> std::io::Result<()> {
-    if mode == OutputMode::Modern && fmt.maybe_color() {
-        // OSC 8 opener: ESC ] 8 ; ; URL ST
-        // ST (String Terminator) = ESC backslash
-        {
-            let mut raw = fmt.raw()?;
-            write!(raw, "\x1b]8;;{url}\x1b\\")?;
-        }
-        // Visible text with label styling.
-        fmt.push_label("url");
-        write!(fmt, "{text}")?;
-        fmt.pop_label();
-        // OSC 8 closer: ESC ] 8 ; ; ST
-        {
-            let mut raw = fmt.raw()?;
-            write!(raw, "\x1b]8;;\x1b\\")?;
-        }
-    } else {
-        // Classic / plain-text fallback: visible text (URL)
-        write!(fmt, "{text} ({url})")?;
-    }
-    Ok(())
-}
-
-/// Render a status badge.
-///
-/// In **modern** mode, renders a pill-shaped badge using Powerline rounded
-/// glyphs with background-colored inner text and `"cap"` sub-labels for
-/// the glyph transitions.
-///
-/// In **classic** mode, renders `[Status]` using foreground-only color
-/// and ASCII brackets.
-fn render_status_pill(
-    fmt: &mut dyn Formatter,
-    status: Option<ChangeStatus>,
-    mode: OutputMode,
-) -> std::io::Result<()> {
-    let (label, text) = match status {
-        Some(ChangeStatus::Open) => ("status_open", "Open"),
-        Some(ChangeStatus::Closed) => ("status_closed", "Closed"),
-        Some(ChangeStatus::Merged) => ("status_merged", "Merged"),
-        Some(ChangeStatus::Draft) => ("status_draft", "Draft"),
-        None => ("status_unknown", "?"),
-    };
-
-    fmt.push_label(label);
-
-    match mode {
-        OutputMode::Modern => {
-            // Left cap: colored glyph on default background.
-            fmt.push_label("cap");
-            write!(fmt, "{PILL_LEFT_MODERN}")?;
-            fmt.pop_label();
-
-            // Inner text: white on colored background.
-            write!(fmt, " {text} ")?;
-
-            // Right cap: colored glyph on default background.
-            fmt.push_label("cap");
-            write!(fmt, "{PILL_RIGHT_MODERN}")?;
-            fmt.pop_label();
-        }
-        OutputMode::Classic => {
-            // Simple bracketed badge with fg-only color.
-            write!(fmt, "{PILL_LEFT_CLASSIC}{text}{PILL_RIGHT_CLASSIC}")?;
-        }
-    }
-
-    fmt.pop_label();
-    Ok(())
-}
-
-/// Extract a display ID from stored [`ForgeMeta`].
-fn format_meta_id(meta: &ForgeMeta) -> String {
-    match &meta.forge {
-        Some(ForgeOneof::Github(gh)) => gh.number.to_string(),
-        Some(ForgeOneof::Gitlab(gl)) => format!("!{}", gl.iid),
-        None => "?".to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::format::{PILL_LEFT_MODERN, PILL_RIGHT_MODERN};
     use jj_lib::op_store::{LocalRemoteRefTarget, RefTarget};
 
     static ABSENT_TARGET: RefTarget = RefTarget::absent();
+    use jj_spice_lib::forge::ChangeStatus;
     use jj_spice_lib::forge::github::GitHubChangeRequest;
-    use jj_spice_lib::protos::change_request::{ChangeRequests, GitHubMeta};
+    use jj_spice_lib::protos::change_request::forge_meta::Forge as ForgeOneof;
+    use jj_spice_lib::protos::change_request::{ChangeRequests, ForgeMeta, GitHubMeta};
 
     /// Map from bookmark name to its live change request fetch result.
     type LiveCrMap = HashMap<String, Result<Box<dyn ChangeRequest>, String>>;
