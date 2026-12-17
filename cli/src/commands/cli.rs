@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 
 use clap::builder::StyledStr;
 use clap::builder::Styles;
@@ -88,6 +89,8 @@ pub enum StackCommand {
     Clean(CleanArgs),
     /// Show the bookmark DAG with change request status.
     Log(LogArgs),
+    /// Navigate between bookmarks in the current stack.
+    Navigate(NavigateArgs),
     /// Submit the current stack of bookmarks for review.
     Submit(SubmitArgs),
     /// Discover and track existing change requests for bookmarks in the stack.
@@ -199,6 +202,40 @@ pub struct CleanArgs {
     /// Show what would be removed without making changes.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+/// Arguments for `jj-spice stack navigate`.
+#[derive(Args, Clone, Debug)]
+pub struct NavigateArgs {
+    /// Create a new empty working-copy commit on top of the target bookmark
+    /// instead of editing it directly.
+    #[arg(long, global = true)]
+    pub new: bool,
+
+    /// Where to navigate within the current stack.
+    #[command(subcommand)]
+    pub target: NavigateTarget,
+}
+
+/// Target bookmark position for `jj-spice stack navigate`.
+#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigateTarget {
+    /// Move to the previous (ascendant) bookmark in the stack.
+    Prev {
+        /// Number of bookmarks to move backward (default: 1).
+        #[arg(default_value_t = NonZeroUsize::MIN)]
+        count: NonZeroUsize,
+    },
+    /// Move to the next (descendant) bookmark in the stack.
+    Next {
+        /// Number of bookmarks to move forward (default: 1).
+        #[arg(default_value_t = NonZeroUsize::MIN)]
+        count: NonZeroUsize,
+    },
+    /// Move to the head bookmark of the current stack.
+    Head,
+    /// Move to the root bookmark of the current stack.
+    Root,
 }
 
 /// Arguments for the `util` subcommand group.
@@ -567,6 +604,141 @@ mod tests {
             }) => assert!(args.dry_run),
             _ => panic!("expected Clean"),
         }
+    }
+
+    // ---- Stack navigate tests ----
+
+    #[test]
+    fn parse_stack_navigate_prev_default() {
+        let cli = Cli::try_parse_from(["jj-spice", "stack", "navigate", "prev"]).unwrap();
+        match cli.command {
+            SpiceCommand::Stack(StackArgs {
+                command: StackCommand::Navigate(args),
+            }) => {
+                assert!(!args.new);
+                assert_eq!(
+                    args.target,
+                    NavigateTarget::Prev {
+                        count: NonZeroUsize::MIN
+                    }
+                );
+            }
+            _ => panic!("expected Navigate"),
+        }
+    }
+
+    #[test]
+    fn parse_stack_navigate_prev_with_count() {
+        let cli = Cli::try_parse_from(["jj-spice", "stack", "navigate", "prev", "2"]).unwrap();
+        match cli.command {
+            SpiceCommand::Stack(StackArgs {
+                command: StackCommand::Navigate(args),
+            }) => {
+                assert!(!args.new);
+                assert_eq!(
+                    args.target,
+                    NavigateTarget::Prev {
+                        count: NonZeroUsize::new(2).unwrap(),
+                    }
+                );
+            }
+            _ => panic!("expected Navigate"),
+        }
+    }
+
+    #[test]
+    fn parse_stack_navigate_next_default_and_count() {
+        let cli = Cli::try_parse_from(["jj-spice", "stack", "navigate", "next"]).unwrap();
+        match cli.command {
+            SpiceCommand::Stack(StackArgs {
+                command: StackCommand::Navigate(args),
+            }) => {
+                assert_eq!(
+                    args.target,
+                    NavigateTarget::Next {
+                        count: NonZeroUsize::MIN
+                    }
+                );
+            }
+            _ => panic!("expected Navigate"),
+        }
+
+        let cli = Cli::try_parse_from(["jj-spice", "stack", "navigate", "next", "3"]).unwrap();
+        match cli.command {
+            SpiceCommand::Stack(StackArgs {
+                command: StackCommand::Navigate(args),
+            }) => {
+                assert_eq!(
+                    args.target,
+                    NavigateTarget::Next {
+                        count: NonZeroUsize::new(3).unwrap(),
+                    }
+                );
+            }
+            _ => panic!("expected Navigate"),
+        }
+    }
+
+    #[test]
+    fn parse_stack_navigate_head_and_root() {
+        let cli = Cli::try_parse_from(["jj-spice", "stack", "navigate", "head"]).unwrap();
+        match cli.command {
+            SpiceCommand::Stack(StackArgs {
+                command: StackCommand::Navigate(args),
+            }) => {
+                assert!(!args.new);
+                assert_eq!(args.target, NavigateTarget::Head);
+            }
+            _ => panic!("expected Navigate"),
+        }
+
+        let cli = Cli::try_parse_from(["jj-spice", "stack", "navigate", "root"]).unwrap();
+        match cli.command {
+            SpiceCommand::Stack(StackArgs {
+                command: StackCommand::Navigate(args),
+            }) => {
+                assert!(!args.new);
+                assert_eq!(args.target, NavigateTarget::Root);
+            }
+            _ => panic!("expected Navigate"),
+        }
+    }
+
+    #[test]
+    fn parse_stack_navigate_new_flag_before_or_after_target() {
+        let cli = Cli::try_parse_from(["jj-spice", "stack", "navigate", "--new", "prev"]).unwrap();
+        match cli.command {
+            SpiceCommand::Stack(StackArgs {
+                command: StackCommand::Navigate(args),
+            }) => {
+                assert!(args.new);
+                assert_eq!(
+                    args.target,
+                    NavigateTarget::Prev {
+                        count: NonZeroUsize::MIN
+                    }
+                );
+            }
+            _ => panic!("expected Navigate"),
+        }
+
+        let cli = Cli::try_parse_from(["jj-spice", "stack", "navigate", "head", "--new"]).unwrap();
+        match cli.command {
+            SpiceCommand::Stack(StackArgs {
+                command: StackCommand::Navigate(args),
+            }) => {
+                assert!(args.new);
+                assert_eq!(args.target, NavigateTarget::Head);
+            }
+            _ => panic!("expected Navigate"),
+        }
+    }
+
+    #[test]
+    fn parse_stack_navigate_zero_count_or_missing_target_fails() {
+        assert!(Cli::try_parse_from(["jj-spice", "stack", "navigate"]).is_err());
+        assert!(Cli::try_parse_from(["jj-spice", "stack", "navigate", "prev", "0"]).is_err());
+        assert!(Cli::try_parse_from(["jj-spice", "stack", "navigate", "next", "0"]).is_err());
     }
 
     // ---- Util completion tests ----
