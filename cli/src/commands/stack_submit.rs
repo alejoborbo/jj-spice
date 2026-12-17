@@ -59,18 +59,15 @@ enum ResolvedBaseBookmark {
 /// forge-specific format.
 pub async fn run(
     args: &SubmitArgs,
-    env: &SpiceEnv,
+    env: &mut SpiceEnv,
     forge: &dyn Forge,
     source_repo: Option<&str>,
     trunk: &CommitId,
     head: &CommitId,
     trunk_name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let store = &env.store;
-    let cr_store = ChangeRequestStore::new(store);
-    let graph = BookmarkGraph::build_active_graph(env.repo.as_ref(), trunk, head)?;
     let text_editor = TextEditor::from_settings(&env.settings)?;
-    let mut state = cr_store.load()?;
+    let mut state = ChangeRequestStore::new(&env.store).load()?;
 
     let auto_accept = env
         .config()
@@ -90,6 +87,7 @@ pub async fn run(
     // transaction first.  The returned repo (or `env.repo` if nothing was
     // tracked) is then used to classify every bookmark's push action and to
     // validate commits.
+    let graph = BookmarkGraph::build_active_graph(env.repo.as_ref(), trunk, head)?;
     let (repo_for_push, push_entries, cr_metas) =
         collect_push_data(env, &graph, auto_accept, args.auto_track_bookmarks).await?;
 
@@ -97,6 +95,14 @@ pub async fn run(
     if !push_entries.is_empty() {
         batch_push(env, &repo_for_push, trunk, push_entries).await?;
     }
+
+    let cr_store = ChangeRequestStore::new(&env.store);
+    let head = env
+        .repo
+        .view()
+        .get_wc_commit_id(env.workspace.workspace_name())
+        .unwrap_or(head);
+    let graph = BookmarkGraph::build_active_graph(env.repo.as_ref(), trunk, head)?;
 
     // ── Pass 2: Create / retarget change requests ──
     for meta in &cr_metas {
@@ -451,7 +457,7 @@ fn remap_push_targets(
 /// Sign selected commits and push all bookmarks in a single transaction.
 /// Commit the local updates only after the push succeeds.
 async fn batch_push(
-    env: &SpiceEnv,
+    env: &mut SpiceEnv,
     repo: &Arc<ReadonlyRepo>,
     trunk: &CommitId,
     entries: Vec<BookmarkPushEntry>,
@@ -540,23 +546,23 @@ async fn batch_push(
         &GitPushOptions::default(),
     )?;
 
-    print_push_stats(&env.ui, &push_stats)?;
-
-    // 6. Commit the transaction so jj's local state matches the remote.
-    if push_stats.all_ok() {
-        tx.commit("push stack bookmarks").await?;
-        for entry in &entries {
-            writeln!(
-                env.ui.stdout_formatter(),
-                "Pushed {} to {}",
-                entry.name,
-                remote.as_str(),
-            )?;
-        }
-        Ok(())
-    } else {
-        Err("Failed to push some bookmarks".into())
+    // Publish a successful push locally before reporting it.
+    if !push_stats.all_ok() {
+        print_push_stats(&env.ui, &push_stats)?;
+        return Err("Failed to push some bookmarks".into());
     }
+    env.commit_and_update_working_copy(tx, "push stack bookmarks")
+        .await?;
+    print_push_stats(&env.ui, &push_stats)?;
+    for entry in &entries {
+        writeln!(
+            env.ui.stdout_formatter(),
+            "Pushed {} to {}",
+            entry.name,
+            remote.as_str(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Post stack-trace comments on all change requests concurrently.
@@ -885,7 +891,7 @@ mod tests {
             .await
             .unwrap();
 
-        let local = test_repo::open(
+        let mut local = test_repo::open(
             local_path.path(),
             &["revsets.git-sign-on-push='description(feature)'"],
         );
@@ -896,7 +902,8 @@ mod tests {
                 after: Some(tip.id().clone()),
             },
         }];
-        super::batch_push(&local, &local.repo, &root, entries)
+        let repo = local.repo.clone();
+        super::batch_push(&mut local, &repo, &root, entries)
             .await
             .unwrap();
         let local = test_repo::open(local_path.path(), &[]);
@@ -917,6 +924,17 @@ mod tests {
                 .get_wc_commit_id(local.workspace.workspace_name()),
             Some(signed.id())
         );
+        assert_eq!(
+            local.workspace.working_copy().operation_id(),
+            local.repo.op_id()
+        );
+        if colocated {
+            use jj_lib::object_id::ObjectId as _;
+
+            let git_repo = jj_lib::git::get_git_repo(local.repo.store()).unwrap();
+            let git_ref = git_repo.find_reference("refs/heads/feature").unwrap();
+            assert_eq!(git_ref.id().to_string(), signed.id().hex());
+        }
         test_repo::is_fresh(&local, &local.repo, &signed).await
     }
 
