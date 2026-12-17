@@ -6,6 +6,7 @@ use futures::TryStreamExt as _;
 use itertools::Itertools;
 use jj_cli::description_util::TextEditor;
 use jj_cli::git_util::{GitSubprocessUi, print_push_stats};
+use jj_cli::revset_util::parse_remote_auto_track_bookmarks_map_for_new_bookmarks;
 use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
 use jj_lib::git::{self, GitPushOptions, GitPushRefTargets};
@@ -23,7 +24,7 @@ use jj_spice_lib::protos::change_request::{ChangeRequests, ForgeMeta};
 use jj_spice_lib::store::change_request::ChangeRequestStore;
 
 use crate::commands::cli::SubmitArgs;
-use crate::commands::env::SpiceEnv;
+use crate::commands::env::{SpiceEnv, cmd_err};
 
 /// Push data collected for a single bookmark during the first pass.
 struct BookmarkPushEntry {
@@ -91,7 +92,7 @@ pub async fn run(
     // tracked) is then used to classify every bookmark's push action and to
     // validate commits.
     let (repo_for_push, push_entries, cr_metas) =
-        collect_push_data(env, &graph, auto_accept, args.auto_track_bookmarks).await?;
+        collect_push_data(env, &graph, auto_accept).await?;
 
     // ── Batch sign + push (single transaction) ──
     if !push_entries.is_empty() {
@@ -274,12 +275,11 @@ async fn collect_push_data(
     env: &SpiceEnv,
     graph: &BookmarkGraph<'_>,
     auto_accept: bool,
-    auto_track_bookmark: bool,
 ) -> Result<CollectedPushData, Box<dyn std::error::Error>> {
     let remote = env.get_default_remote();
 
-    // Track all bookmarks that need tracking in a single transaction.
-    let repo_after_track = track_needed_bookmarks(env, graph, &remote, auto_track_bookmark).await?;
+    // Track bookmarks that match the user's jj auto-track config.
+    let repo_after_track = track_needed_bookmarks(env, graph, &remote).await?;
     let repo = repo_after_track.unwrap_or_else(|| Arc::clone(&env.repo));
 
     let mut push_entries: Vec<BookmarkPushEntry> = Vec::new();
@@ -299,16 +299,14 @@ async fn collect_push_data(
         // Classify the push action from the (possibly updated) repo view.
         let name = bookmark.name();
         let Some(push_action) = classify_push_for_bookmark(&repo, name, &remote) else {
-            if !auto_track_bookmark {
-                writeln!(
-                    env.ui.hint_default(),
-                    "No remote ref found for bookmark {name}. Run \
-                     `jj bookmark track {name} --remote={}` to track it.",
-                    remote.as_symbol(),
-                )?;
-                return Err(format!("No remote ref found for bookmark {name}").into());
-            }
-            continue;
+            writeln!(
+                env.ui.hint_default(),
+                "No remote ref found for bookmark {name}. Run \
+                 `jj bookmark track {name} --remote={remote}` to track it, \
+                 or set `remotes.{remote}.auto-track-bookmarks` in your jj config.",
+                remote = remote.as_symbol(),
+            )?;
+            return Err(format!("No remote ref found for bookmark {name}").into());
         };
 
         match push_action {
@@ -379,7 +377,39 @@ fn classify_push_for_bookmark(
     }))
 }
 
-/// Track all bookmarks that need tracking in a single committed transaction.
+/// Collect untracked bookmark names in `graph` that match the remote's
+/// `auto-track-bookmarks` or `auto-track-created-bookmarks` pattern.
+fn bookmarks_to_auto_track(
+    env: &SpiceEnv,
+    graph: &BookmarkGraph<'_>,
+    remote: &RemoteNameBuf,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let remote_settings = env.settings.remote_settings()?;
+    let auto_track_matchers =
+        parse_remote_auto_track_bookmarks_map_for_new_bookmarks(&env.ui, &remote_settings)
+            .map_err(cmd_err)?;
+
+    let Some(matcher) = auto_track_matchers.get(remote) else {
+        return Ok(Vec::new());
+    };
+
+    Ok(graph
+        .iter_graph()?
+        .filter_map(|node| {
+            let bookmark = node.bookmark();
+            let untracked = bookmark.remote_ref(remote).is_none();
+            (untracked && matcher.is_match(bookmark.name())).then(|| bookmark.name().to_string())
+        })
+        .collect())
+}
+
+/// Track bookmarks that match the user's `remotes.<remote>.auto-track-bookmarks`
+/// (and `auto-track-created-bookmarks`) jj config.
+///
+/// Only bookmarks in the stack graph that have no remote ref for the push
+/// remote are considered. Matching bookmarks get an absent-but-tracked remote
+/// ref, which `classify_ref_push_action` classifies as `Update` (push for
+/// the first time).
 ///
 /// Returns `Some(repo)` with the updated state if any bookmarks were tracked,
 /// or `None` if nothing needed tracking.
@@ -387,37 +417,15 @@ async fn track_needed_bookmarks(
     env: &SpiceEnv,
     graph: &BookmarkGraph<'_>,
     remote: &RemoteNameBuf,
-    auto_track: bool,
 ) -> Result<Option<Arc<ReadonlyRepo>>, Box<dyn std::error::Error>> {
-    if !auto_track {
-        return Ok(None);
-    }
-
-    let mut names_to_track: Vec<String> = Vec::new();
-
-    for bookmark_node in graph.iter_graph()? {
-        let bookmark = bookmark_node.bookmark();
-
-        // Already has a remote ref — no tracking needed.
-        if bookmark.remote_ref(remote).is_some() {
-            continue;
-        }
-
-        // Track unconditionally — even if the remote doesn't have a branch
-        // with this name yet.  Tracking creates an absent-but-tracked remote
-        // ref, which classify_bookmark_push_action correctly classifies as
-        // Update (i.e. "push for the first time").
-        names_to_track.push(bookmark.name().to_string());
-    }
-
+    let names_to_track = bookmarks_to_auto_track(env, graph, remote)?;
     if names_to_track.is_empty() {
         return Ok(None);
     }
 
     let mut tx = env.repo.start_transaction();
     for name in &names_to_track {
-        let ref_name = RefName::new(name);
-        let symbol = ref_name.to_remote_symbol(remote);
+        let symbol = RefName::new(name).to_remote_symbol(remote);
         tx.repo_mut().track_remote_bookmark(symbol).await?;
     }
 
@@ -847,6 +855,7 @@ mod tests {
     use jj_lib::ref_name::RefNameBuf;
     use jj_lib::settings::SignBehavior;
     use jj_lib::settings::SignSettings;
+    use jj_spice_lib::bookmark::graph::BookmarkGraph;
     use jj_spice_lib::protos::change_request::forge_meta::Forge as ForgeOneof;
     use jj_spice_lib::protos::change_request::{ForgeMeta, GitHubMeta};
 
@@ -928,6 +937,177 @@ mod tests {
             (colocated, internal_git),
             (true, true),
             "fresh working copy (colocated, non-colocated)"
+        );
+    }
+
+    async fn setup_stack_repo(
+        bookmarks: &[&str],
+        untracked_remote_bookmarks: &[&str],
+    ) -> (tempfile::TempDir, tempfile::TempDir, CommitId, CommitId) {
+        use jj_lib::op_store::{RefTarget, RemoteRef, RemoteRefState};
+        use jj_lib::ref_name::{RefName, RemoteName};
+        use jj_lib::repo::Repo as _;
+
+        let origin_path = tempfile::tempdir().unwrap();
+        let local_path = tempfile::tempdir().unwrap();
+        let origin = test_repo::init(origin_path.path(), true).await;
+        let local = test_repo::init(local_path.path(), false).await;
+        let root = local.repo.store().root_commit_id().clone();
+
+        let mut tx = local.repo.start_transaction();
+        test_repo::add_origin(tx.repo_mut(), &origin);
+        let trunk = test_repo::commit(tx.repo_mut(), &root, "trunk").await;
+        let mut tip = trunk.clone();
+        for name in bookmarks {
+            tip = test_repo::commit(tx.repo_mut(), tip.id(), name).await;
+            let ref_name = RefName::new(name);
+            tx.repo_mut()
+                .set_local_bookmark_target(ref_name, RefTarget::normal(tip.id().clone()));
+            if untracked_remote_bookmarks.contains(name) {
+                let symbol = ref_name.to_remote_symbol(RemoteName::new("origin"));
+                tx.repo_mut().set_remote_bookmark(
+                    symbol,
+                    RemoteRef {
+                        target: RefTarget::normal(tip.id().clone()),
+                        state: RemoteRefState::New,
+                    },
+                );
+            }
+        }
+        tx.commit("Build bookmark stack").await.unwrap();
+
+        (
+            origin_path,
+            local_path,
+            trunk.id().clone(),
+            tip.id().clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn auto_track_bookmarks_tracks_matching_and_skips_unmatched() {
+        use jj_lib::ref_name::{RefName, RemoteNameBuf};
+
+        let (_origin, local_path, trunk, head) =
+            setup_stack_repo(&["feat/a", "chore/b"], &[]).await;
+        let remote = RemoteNameBuf::from("origin");
+
+        let local = test_repo::open(
+            local_path.path(),
+            &["remotes.origin.auto-track-bookmarks=\"feat/*\""],
+        );
+        let graph = BookmarkGraph::build_active_graph(local.repo.as_ref(), &trunk, &head).unwrap();
+
+        let tracked_repo = super::track_needed_bookmarks(&local, &graph, &remote)
+            .await
+            .unwrap()
+            .expect("matching bookmark should be tracked");
+
+        let feat_ref = tracked_repo
+            .view()
+            .get_remote_bookmark(RefName::new("feat/a").to_remote_symbol(&remote));
+        let chore_ref = tracked_repo
+            .view()
+            .get_remote_bookmark(RefName::new("chore/b").to_remote_symbol(&remote));
+        assert!(feat_ref.is_tracked());
+        assert!(!chore_ref.is_tracked());
+
+        // With wildcard pattern, collect_push_data tracks remaining bookmarks and queues pushes.
+        let local = test_repo::open(
+            local_path.path(),
+            &["remotes.origin.auto-track-bookmarks=\"*\""],
+        );
+        let graph = BookmarkGraph::build_active_graph(local.repo.as_ref(), &trunk, &head).unwrap();
+        let (_repo, push_entries, cr_metas) = super::collect_push_data(&local, &graph, true)
+            .await
+            .unwrap();
+        assert_eq!(push_entries.len(), 2);
+        assert_eq!(cr_metas.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn auto_track_created_bookmarks_tracks_matching() {
+        use jj_lib::ref_name::{RefName, RemoteNameBuf};
+
+        let (_origin, local_path, trunk, head) =
+            setup_stack_repo(&["feat/a", "chore/b"], &[]).await;
+        let remote = RemoteNameBuf::from("origin");
+
+        let local = test_repo::open(
+            local_path.path(),
+            &["remotes.origin.auto-track-created-bookmarks=\"feat/*\""],
+        );
+        let graph = BookmarkGraph::build_active_graph(local.repo.as_ref(), &trunk, &head).unwrap();
+
+        let tracked_repo = super::track_needed_bookmarks(&local, &graph, &remote)
+            .await
+            .unwrap()
+            .expect("matching bookmark should be tracked");
+
+        assert!(
+            tracked_repo
+                .view()
+                .get_remote_bookmark(RefName::new("feat/a").to_remote_symbol(&remote))
+                .is_tracked()
+        );
+        assert!(
+            !tracked_repo
+                .view()
+                .get_remote_bookmark(RefName::new("chore/b").to_remote_symbol(&remote))
+                .is_tracked()
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_track_skips_existing_untracked_remote_ref() {
+        use jj_lib::ref_name::RemoteNameBuf;
+
+        let (_origin, local_path, trunk, head) = setup_stack_repo(&["feat/a"], &["feat/a"]).await;
+        let remote = RemoteNameBuf::from("origin");
+
+        let local = test_repo::open(
+            local_path.path(),
+            &["remotes.origin.auto-track-bookmarks=\"*\""],
+        );
+        let graph = BookmarkGraph::build_active_graph(local.repo.as_ref(), &trunk, &head).unwrap();
+
+        let tracked_repo = super::track_needed_bookmarks(&local, &graph, &remote)
+            .await
+            .unwrap();
+        assert!(tracked_repo.is_none());
+
+        let err = super::collect_push_data(&local, &graph, true)
+            .await
+            .err()
+            .expect("untracked remote ref should not be pushed");
+        assert!(
+            err.to_string()
+                .contains("No remote ref found for bookmark feat/a")
+        );
+    }
+
+    #[tokio::test]
+    async fn default_config_tracks_nothing_and_errors_in_collect_push_data() {
+        use jj_lib::ref_name::RemoteNameBuf;
+
+        let (_origin, local_path, trunk, head) = setup_stack_repo(&["feat/a"], &[]).await;
+        let remote = RemoteNameBuf::from("origin");
+
+        let local = test_repo::open(local_path.path(), &[]);
+        let graph = BookmarkGraph::build_active_graph(local.repo.as_ref(), &trunk, &head).unwrap();
+
+        let tracked_repo = super::track_needed_bookmarks(&local, &graph, &remote)
+            .await
+            .unwrap();
+        assert!(tracked_repo.is_none());
+
+        let err = super::collect_push_data(&local, &graph, true)
+            .await
+            .err()
+            .expect("untracked bookmark should fail without auto-track config");
+        assert!(
+            err.to_string()
+                .contains("No remote ref found for bookmark feat/a")
         );
     }
 
