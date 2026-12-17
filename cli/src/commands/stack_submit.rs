@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures::TryStreamExt as _;
 use itertools::Itertools;
 use jj_cli::description_util::TextEditor;
+use jj_cli::formatter::{Formatter, FormatterFactory};
 use jj_cli::git_util::{GitSubprocessUi, print_push_stats};
 use jj_cli::ui::Ui;
 use jj_lib::backend::CommitId;
@@ -18,12 +19,15 @@ use jj_lib::revset::ResolvedRevsetExpression;
 use jj_lib::settings::SignBehavior;
 use jj_spice_lib::bookmark::graph::BookmarkGraph;
 use jj_spice_lib::comments::{Comment, LiveCrData};
-use jj_spice_lib::forge::{CreateParams, Forge};
+use jj_spice_lib::forge::{ChangeRequest, ChangeStatus, CreateParams, Forge};
 use jj_spice_lib::protos::change_request::{ChangeRequests, ForgeMeta};
 use jj_spice_lib::store::change_request::ChangeRequestStore;
 
 use crate::commands::cli::SubmitArgs;
-use crate::commands::env::SpiceEnv;
+use crate::commands::env::{OutputMode, SpiceEnv};
+use crate::commands::format::{
+    build_formatter_factory, format_meta_id, render_status_pill, status_badge_text, write_hyperlink,
+};
 
 /// Push data collected for a single bookmark during the first pass.
 struct BookmarkPushEntry {
@@ -31,13 +35,28 @@ struct BookmarkPushEntry {
     push_update: Diff<Option<CommitId>>,
 }
 
-/// Collected data from the first pass: repo snapshot, push entries, and CR
-/// metadata.
-type CollectedPushData = (
-    Arc<ReadonlyRepo>,
-    Vec<BookmarkPushEntry>,
-    Vec<BookmarkCrMeta>,
-);
+/// Push disposition for a single bookmark during Phase 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushStatus {
+    Pushed,
+    UpToDate,
+    Skipped,
+}
+
+/// Push status recorded per bookmark for Phase 1 output.
+struct BookmarkPushStatus {
+    name: String,
+    status: PushStatus,
+}
+
+/// Collected data from the first pass: repo snapshot, push entries, push
+/// statuses, and CR metadata.
+struct CollectedPushData {
+    repo: Arc<ReadonlyRepo>,
+    push_entries: Vec<BookmarkPushEntry>,
+    push_statuses: Vec<BookmarkPushStatus>,
+    cr_metas: Vec<BookmarkCrMeta>,
+}
 
 /// Metadata collected per bookmark for change-request creation in the second pass.
 struct BookmarkCrMeta {
@@ -46,10 +65,91 @@ struct BookmarkCrMeta {
     commits: Vec<CommitId>,
 }
 
+/// Action taken for a bookmark's change request during Phase 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmitAction {
+    Created,
+    Retargeted,
+    UpToDate,
+}
+
+impl SubmitAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Created => "Created",
+            Self::Retargeted => "Retargeted",
+            Self::UpToDate => "Up to date",
+        }
+    }
+
+    fn color_label(self) -> &'static str {
+        match self {
+            Self::Created => "action_created",
+            Self::Retargeted => "action_retargeted",
+            Self::UpToDate => "action_unchanged",
+        }
+    }
+}
+
+/// Live display info captured from the forge batch query during comment posting.
+struct CrDisplayInfo {
+    id: String,
+    link_label: String,
+    url: String,
+    status: ChangeStatus,
+}
+
+/// Outcome recorded for each bookmark in the stack, used to render the final summary.
+struct SubmitOutcome {
+    bookmark: String,
+    action: SubmitAction,
+    cr_id: String,
+    link_label: Option<String>,
+    url: Option<String>,
+    status: Option<ChangeStatus>,
+}
+
+impl SubmitOutcome {
+    fn from_cr(bookmark: &str, action: SubmitAction, cr: &dyn ChangeRequest) -> Self {
+        Self {
+            bookmark: bookmark.to_string(),
+            action,
+            cr_id: cr.id(),
+            link_label: Some(cr.link_label()),
+            url: Some(cr.url().to_string()),
+            status: Some(cr.status()),
+        }
+    }
+
+    fn apply_live_info(&mut self, info: &CrDisplayInfo) {
+        self.cr_id = info.id.clone();
+        self.link_label = Some(info.link_label.clone());
+        self.url = Some(info.url.clone());
+        self.status = Some(info.status);
+    }
+}
+
 /// Whether a base bookmark has been resolved, or a user input is needed.
 enum ResolvedBaseBookmark {
     Resolved(String),
     NeedUserInput,
+}
+
+/// Shared read-only context passed across `stack submit` phases.
+struct SubmitContext<'a> {
+    env: &'a SpiceEnv,
+    factory: &'a FormatterFactory,
+    forge: &'a dyn Forge,
+    source_repo: Option<&'a str>,
+}
+
+impl<'a> SubmitContext<'a> {
+    fn write_formatted(
+        &self,
+        render: impl FnOnce(&mut dyn Formatter) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        write_formatted(&self.env.ui, self.factory, render)
+    }
 }
 
 /// Create change requests for each bookmark in the current stack (trunk..@).
@@ -84,21 +184,42 @@ pub async fn run(
         .get::<bool>(["spice", "auto-clean"])
         .unwrap_or(true);
 
-    // ── Pass 1: Track bookmarks, classify push actions, collect metadata ──
-    //
-    // Bookmark tracking changes the repo view, so we do it in a dedicated
-    // transaction first.  The returned repo (or `env.repo` if nothing was
-    // tracked) is then used to classify every bookmark's push action and to
-    // validate commits.
-    let (repo_for_push, push_entries, cr_metas) =
-        collect_push_data(env, &graph, auto_accept, args.auto_track_bookmarks).await?;
+    let factory = build_formatter_factory(env)?;
+    let ctx = SubmitContext {
+        env,
+        factory: &factory,
+        forge,
+        source_repo,
+    };
 
-    // ── Batch sign + push (single transaction) ──
-    if !push_entries.is_empty() {
-        batch_push(env, &repo_for_push, trunk, push_entries).await?;
+    // ── Pass 1: Track bookmarks, classify push actions, collect metadata ──
+    let CollectedPushData {
+        repo: repo_for_push,
+        push_entries,
+        push_statuses,
+        cr_metas,
+    } = collect_push_data(&ctx, &graph, auto_accept, args.auto_track_bookmarks).await?;
+
+    if cr_metas.is_empty() {
+        writeln!(
+            env.ui.hint_default(),
+            "No bookmarks found between {trunk_name} and @.",
+        )?;
+        return Ok(());
     }
 
+    // ── Batch sign + push (single transaction) ──
+    run_push_phase(&ctx, &repo_for_push, trunk, push_entries, &push_statuses).await?;
+
     // ── Pass 2: Create / retarget change requests ──
+    ctx.write_formatted(|fmt| {
+        writeln!(fmt)?;
+        write_heading(fmt, "Submitting change requests...")?;
+        writeln!(fmt)
+    })?;
+
+    let mut outcomes: Vec<SubmitOutcome> = Vec::with_capacity(cr_metas.len());
+
     for meta in &cr_metas {
         let maybe_cr = get_existing_change_request(
             &env.ui,
@@ -113,93 +234,38 @@ pub async fn run(
 
         let base_bookmark = get_base_bookmark(&env.ui, &maybe_cr, meta, trunk_name)?;
 
-        if let Some(forge_meta) = maybe_cr {
-            match forge_meta.target_branch() {
-                Some(tb) if tb != base_bookmark => {
-                    let cr = forge
-                        .update_base(&forge_meta, &base_bookmark)
-                        .await
-                        .map_err(|e| e as Box<dyn std::error::Error>)?;
-
-                    // Retargeting the base branch should not change the comment ID.
-                    // Set the comment ID with the one from the existing CR.
-                    let mut new_forge_meta = cr.to_forge_meta();
-                    if let Some(comment_id) = forge_meta.comment_id() {
-                        new_forge_meta.set_comment_id(comment_id);
-                    }
-
-                    state.set(meta.name.clone(), new_forge_meta);
-                    writeln!(
-                        env.ui.stdout_formatter(),
-                        "Base branch has been retargeted to {}, updating change request: {}",
-                        base_bookmark,
-                        cr.id(),
-                    )?;
-                }
-                _ => {
-                    writeln!(
-                        env.ui.hint_no_heading(),
-                        "{}: already tracked, skipping",
-                        meta.name,
-                    )?;
-                }
-            }
-            continue;
-        }
-
-        writeln!(
-            env.ui.stdout_formatter(),
-            "Creating change request for: {}",
-            meta.name
-        )?;
-
-        writeln!(
-            env.ui.stdout_formatter(),
-            "Base bookmark: {}",
-            base_bookmark
-        )?;
-
-        let (suggested_title, suggested_body) =
-            build_cr_suggestion(env.repo.as_ref(), &meta.commits)?;
-
-        let title = prompt_title(&env.ui, &suggested_title)?;
-        let description =
-            text_editor.edit_str(&suggested_body, Some(".md"), std::num::NonZeroU32::MIN)?;
-        let is_draft = if args.draft {
-            true
-        } else if args.no_draft {
-            false
+        let outcome = if let Some(forge_meta) = maybe_cr {
+            handle_existing_cr(&ctx, &mut state, &meta.name, &base_bookmark, forge_meta).await?
         } else {
-            env.ui.prompt_yes_no("Draft?", Some(false))?
+            create_new_cr(&ctx, args, &text_editor, &mut state, meta, &base_bookmark).await?
         };
-
-        let params = CreateParams {
-            source_branch: &meta.name,
-            target_branch: &base_bookmark,
-            title: &title,
-            body: Some(&description),
-            is_draft,
-            source_repo,
-        };
-
-        let cr = forge
-            .create(params)
-            .await
-            .map_err(|e| e as Box<dyn std::error::Error>)?;
-        state.set(meta.name.clone(), cr.to_forge_meta());
-
-        writeln!(
-            env.ui.stdout_formatter(),
-            "Created change request: {}",
-            cr.url()
-        )?;
+        outcomes.push(outcome);
     }
 
-    // Post stack-trace comments on all CRs concurrently.
-    post_stack_comments(forge, &graph, &mut state, trunk_name).await?;
+    // ── Pass 3: Post stack-trace comments on all CRs concurrently ──
+    let (updated_comments, live_display) =
+        post_stack_comments(forge, &graph, &mut state, trunk_name).await?;
 
     // Persist CRs and comment IDs to disk.
     cr_store.save(&state)?;
+
+    if updated_comments > 0 {
+        ctx.write_formatted(|fmt| {
+            writeln!(fmt)?;
+            writeln!(
+                fmt,
+                "Updated stack comments on {updated_comments} change request(s)."
+            )
+        })?;
+    }
+
+    for outcome in &mut outcomes {
+        if let Some(info) = live_display.get(&outcome.bookmark) {
+            outcome.apply_live_info(info);
+        }
+    }
+
+    ctx.write_formatted(|fmt| render_summary(fmt, &outcomes, env.output_mode))?;
 
     Ok(())
 }
@@ -266,38 +332,37 @@ fn resolve_base_bookmark(
 
 /// First pass: track untracked bookmarks, classify push actions, and collect
 /// metadata for change-request creation.
-///
-/// Returns the repo snapshot to use for the batch push (may differ from
-/// `env.repo` if bookmarks were tracked), the list of bookmarks that need
-/// pushing, and the CR metadata for the second pass.
 async fn collect_push_data(
-    env: &SpiceEnv,
+    ctx: &SubmitContext<'_>,
     graph: &BookmarkGraph<'_>,
     auto_accept: bool,
     auto_track_bookmark: bool,
 ) -> Result<CollectedPushData, Box<dyn std::error::Error>> {
+    let env = ctx.env;
     let remote = env.get_default_remote();
 
-    // Track all bookmarks that need tracking in a single transaction.
-    let repo_after_track = track_needed_bookmarks(env, graph, &remote, auto_track_bookmark).await?;
+    let (repo_after_track, tracked_bookmarks) =
+        track_needed_bookmarks(env, graph, &remote, auto_track_bookmark).await?;
+    if !tracked_bookmarks.is_empty() {
+        ctx.write_formatted(|fmt| {
+            render_tracked_bookmarks(fmt, &tracked_bookmarks, remote.as_str())
+        })?;
+    }
     let repo = repo_after_track.unwrap_or_else(|| Arc::clone(&env.repo));
 
     let mut push_entries: Vec<BookmarkPushEntry> = Vec::new();
+    let mut push_statuses: Vec<BookmarkPushStatus> = Vec::new();
     let mut cr_metas: Vec<BookmarkCrMeta> = Vec::new();
 
     for bookmark_node in graph.iter_graph()? {
         let bookmark = bookmark_node.bookmark();
-        let commit_ids = bookmark_node.commits();
-
-        // Collect CR metadata (owned data, survives past the borrow of `graph`).
+        let name = bookmark.name();
         cr_metas.push(BookmarkCrMeta {
-            name: bookmark.name().to_string(),
+            name: name.to_string(),
             ascendants: bookmark_node.ascendants().to_vec(),
-            commits: commit_ids.to_vec(),
+            commits: bookmark_node.commits().to_vec(),
         });
 
-        // Classify the push action from the (possibly updated) repo view.
-        let name = bookmark.name();
         let Some(push_action) = classify_push_for_bookmark(&repo, name, &remote) else {
             if !auto_track_bookmark {
                 writeln!(
@@ -312,45 +377,221 @@ async fn collect_push_data(
         };
 
         match push_action {
-            RefPushAction::AlreadyMatches => {}
+            RefPushAction::AlreadyMatches => {
+                push_statuses.push(BookmarkPushStatus {
+                    name: name.to_string(),
+                    status: PushStatus::UpToDate,
+                });
+            }
             RefPushAction::Update(push_update) => {
-                writeln!(
-                    env.ui.warning_default(),
-                    "Untracked changes have been detected.",
-                )?;
-                let should_push = if auto_accept {
-                    writeln!(
-                        env.ui.stdout_formatter(),
-                        "Auto accept is enabled, pushing commits to {}",
-                        remote.as_str(),
-                    )?;
-                    true
-                } else {
-                    env.ui.prompt_yes_no(
-                        &format!("Do you want to push them to {}?", remote.as_str()),
-                        Some(true),
-                    )?
-                };
-
-                if should_push {
+                let should_push =
+                    auto_accept || prompt_bookmark_push(&env.ui, name, remote.as_str())?;
+                let status = if should_push {
                     push_entries.push(BookmarkPushEntry {
-                        name: bookmark.name().to_string(),
+                        name: name.to_string(),
                         push_update,
                     });
-                }
+                    PushStatus::Pushed
+                } else {
+                    PushStatus::Skipped
+                };
+                push_statuses.push(BookmarkPushStatus {
+                    name: name.to_string(),
+                    status,
+                });
             }
             action => {
                 writeln!(
                     env.ui.warning_default(),
-                    "Bookmark {} has unexpected state: {:?}",
-                    bookmark.name(),
-                    action,
+                    "Bookmark {name} has unexpected state: {action:?}",
                 )?;
             }
         }
     }
 
-    Ok((repo, push_entries, cr_metas))
+    Ok(CollectedPushData {
+        repo,
+        push_entries,
+        push_statuses,
+        cr_metas,
+    })
+}
+
+/// Prompt the user to confirm pushing a single bookmark with unpushed changes.
+fn prompt_bookmark_push(ui: &Ui, name: &str, remote: &str) -> std::io::Result<bool> {
+    writeln!(ui.hint_default(), "{name}: unpushed changes detected")?;
+    ui.prompt_yes_no(&format!("Push {name} to {remote}?"), Some(true))
+}
+
+/// Execute Phase 1 push and print per-bookmark push results.
+async fn run_push_phase(
+    ctx: &SubmitContext<'_>,
+    repo: &Arc<ReadonlyRepo>,
+    trunk: &CommitId,
+    push_entries: Vec<BookmarkPushEntry>,
+    push_statuses: &[BookmarkPushStatus],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let remote = ctx.env.get_default_remote();
+    if !push_entries.is_empty() {
+        ctx.write_formatted(|fmt| {
+            write_heading(fmt, &format!("Pushing bookmarks to {}...", remote.as_str()))?;
+            writeln!(fmt)
+        })?;
+        batch_push(ctx.env, repo, trunk, push_entries).await?;
+        ctx.write_formatted(|fmt| render_push_statuses(fmt, push_statuses))?;
+    } else if push_statuses
+        .iter()
+        .any(|s| matches!(s.status, PushStatus::Skipped))
+    {
+        ctx.write_formatted(|fmt| render_push_statuses(fmt, push_statuses))?;
+    } else {
+        ctx.write_formatted(|fmt| {
+            writeln!(fmt, "All bookmarks are up to date on {}.", remote.as_str())
+        })?;
+    }
+    Ok(())
+}
+
+/// Handle an already-tracked change request (retarget if base changed, else skip).
+async fn handle_existing_cr(
+    ctx: &SubmitContext<'_>,
+    state: &mut ChangeRequests,
+    bookmark: &str,
+    base_bookmark: &str,
+    forge_meta: ForgeMeta,
+) -> Result<SubmitOutcome, Box<dyn std::error::Error>> {
+    if let Some(tb) = forge_meta.target_branch()
+        && tb != base_bookmark
+    {
+        let cr = ctx
+            .forge
+            .update_base(&forge_meta, base_bookmark)
+            .await
+            .map_err(|e| e as Box<dyn std::error::Error>)?;
+
+        // Retargeting the base branch should not change the comment ID.
+        let mut new_forge_meta = cr.to_forge_meta();
+        if let Some(comment_id) = forge_meta.comment_id() {
+            new_forge_meta.set_comment_id(comment_id);
+        }
+
+        let outcome = SubmitOutcome::from_cr(bookmark, SubmitAction::Retargeted, cr.as_ref());
+        state.set(bookmark.to_string(), new_forge_meta);
+        ctx.write_formatted(|fmt| {
+            render_cr_line(fmt, &outcome, base_bookmark, ctx.env.output_mode)
+        })?;
+        return Ok(outcome);
+    }
+
+    let cr_id = format_meta_id(&forge_meta);
+    ctx.write_formatted(|fmt| render_cr_skipped(fmt, bookmark, base_bookmark, &cr_id))?;
+
+    Ok(SubmitOutcome {
+        bookmark: bookmark.to_string(),
+        action: SubmitAction::UpToDate,
+        cr_id,
+        link_label: None,
+        url: None,
+        status: None,
+    })
+}
+
+/// Prompt for metadata and create a new change request for a bookmark.
+async fn create_new_cr(
+    ctx: &SubmitContext<'_>,
+    args: &SubmitArgs,
+    text_editor: &TextEditor,
+    state: &mut ChangeRequests,
+    meta: &BookmarkCrMeta,
+    base_bookmark: &str,
+) -> Result<SubmitOutcome, Box<dyn std::error::Error>> {
+    ctx.write_formatted(|fmt| {
+        write_bookmark_arrow(fmt, &meta.name, base_bookmark)?;
+        writeln!(fmt, "creating change request")
+    })?;
+
+    let (suggested_title, suggested_body) =
+        build_cr_suggestion(ctx.env.repo.as_ref(), &meta.commits)?;
+    let title = prompt_title(&ctx.env.ui, &suggested_title)?;
+    let description =
+        text_editor.edit_str(&suggested_body, Some(".md"), std::num::NonZeroU32::MIN)?;
+    let is_draft = if args.draft {
+        true
+    } else if args.no_draft {
+        false
+    } else {
+        ctx.env.ui.prompt_yes_no("Draft?", Some(false))?
+    };
+
+    let cr = ctx
+        .forge
+        .create(CreateParams {
+            source_branch: &meta.name,
+            target_branch: base_bookmark,
+            title: &title,
+            body: Some(&description),
+            is_draft,
+            source_repo: ctx.source_repo,
+        })
+        .await
+        .map_err(|e| e as Box<dyn std::error::Error>)?;
+    let outcome = SubmitOutcome::from_cr(&meta.name, SubmitAction::Created, cr.as_ref());
+    state.set(meta.name.clone(), cr.to_forge_meta());
+    ctx.write_formatted(|fmt| render_cr_line(fmt, &outcome, base_bookmark, ctx.env.output_mode))?;
+
+    Ok(outcome)
+}
+
+/// Render a Phase 2 status line for a created or retargeted change request.
+fn render_cr_line(
+    fmt: &mut dyn Formatter,
+    outcome: &SubmitOutcome,
+    base_bookmark: &str,
+    mode: OutputMode,
+) -> std::io::Result<()> {
+    write_bookmark_arrow(fmt, &outcome.bookmark, base_bookmark)?;
+    fmt.push_label("spice");
+    fmt.push_label(outcome.action.color_label());
+    let verb = match outcome.action {
+        SubmitAction::Created => "created",
+        SubmitAction::Retargeted => "retargeted",
+        SubmitAction::UpToDate => "up to date",
+    };
+    write!(fmt, "{verb}")?;
+    fmt.pop_label();
+    if outcome.action == SubmitAction::Created {
+        write!(fmt, " ")?;
+        render_status_pill(fmt, outcome.status, mode)?;
+    }
+    if let Some(url) = &outcome.url {
+        let link_text = outcome.link_label.as_deref().unwrap_or(&outcome.cr_id);
+        write!(fmt, " ")?;
+        write_hyperlink(fmt, url, link_text, mode)?;
+    }
+    fmt.pop_label();
+    writeln!(fmt)
+}
+
+/// Render a Phase 2 status line for an already-tracked, unchanged CR.
+fn render_cr_skipped(
+    fmt: &mut dyn Formatter,
+    bookmark: &str,
+    base_bookmark: &str,
+    cr_id: &str,
+) -> std::io::Result<()> {
+    write_bookmark_arrow(fmt, bookmark, base_bookmark)?;
+    fmt.push_label("spice");
+    fmt.push_label("action_unchanged");
+    write!(fmt, "already tracked (")?;
+    fmt.pop_label();
+    fmt.push_label("cr_id");
+    write!(fmt, "#{cr_id}")?;
+    fmt.pop_label();
+    fmt.push_label("action_unchanged");
+    writeln!(fmt, "), skipping")?;
+    fmt.pop_label();
+    fmt.pop_label();
+    Ok(())
 }
 
 /// Classify the push action for a bookmark by looking up its refs in the repo.
@@ -381,16 +622,16 @@ fn classify_push_for_bookmark(
 
 /// Track all bookmarks that need tracking in a single committed transaction.
 ///
-/// Returns `Some(repo)` with the updated state if any bookmarks were tracked,
-/// or `None` if nothing needed tracking.
+/// Returns `(Some(repo), tracked_names)` when any bookmarks were tracked, or
+/// `(None, vec![])` if nothing needed tracking.
 async fn track_needed_bookmarks(
     env: &SpiceEnv,
     graph: &BookmarkGraph<'_>,
     remote: &RemoteNameBuf,
     auto_track: bool,
-) -> Result<Option<Arc<ReadonlyRepo>>, Box<dyn std::error::Error>> {
+) -> Result<(Option<Arc<ReadonlyRepo>>, Vec<String>), Box<dyn std::error::Error>> {
     if !auto_track {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
 
     let mut names_to_track: Vec<String> = Vec::new();
@@ -411,7 +652,7 @@ async fn track_needed_bookmarks(
     }
 
     if names_to_track.is_empty() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
 
     let mut tx = env.repo.start_transaction();
@@ -426,7 +667,7 @@ async fn track_needed_bookmarks(
     } else {
         format!("tracked {} bookmarks", names_to_track.len())
     };
-    Ok(Some(tx.commit(description).await?))
+    Ok((Some(tx.commit(description).await?), names_to_track))
 }
 
 /// Remap bookmark push targets after signing rewrites commits.
@@ -545,27 +786,212 @@ async fn batch_push(
     // 6. Commit the transaction so jj's local state matches the remote.
     if push_stats.all_ok() {
         tx.commit("push stack bookmarks").await?;
-        for entry in &entries {
-            writeln!(
-                env.ui.stdout_formatter(),
-                "Pushed {} to {}",
-                entry.name,
-                remote.as_str(),
-            )?;
-        }
         Ok(())
     } else {
         Err("Failed to push some bookmarks".into())
     }
 }
 
+/// Write styled output via the shared spice [`FormatterFactory`] to `ui.stdout()`.
+fn write_formatted(
+    ui: &Ui,
+    factory: &FormatterFactory,
+    render: impl FnOnce(&mut dyn Formatter) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    {
+        let mut fmt = factory.new_formatter(&mut buf);
+        render(&mut *fmt)?;
+    }
+    let mut stdout = ui.stdout();
+    stdout.write_all(&buf)?;
+    stdout.flush()
+}
+
+/// Write a bold section heading styled with `"spice heading"`.
+fn write_heading(fmt: &mut dyn Formatter, text: &str) -> std::io::Result<()> {
+    fmt.push_label("spice");
+    fmt.push_label("heading");
+    write!(fmt, "{text}")?;
+    fmt.pop_label();
+    fmt.pop_label();
+    Ok(())
+}
+
+/// Write a bookmark name styled with `"spice bookmark"`.
+fn write_bookmark(fmt: &mut dyn Formatter, name: &str) -> std::io::Result<()> {
+    fmt.push_label("spice");
+    fmt.push_label("bookmark");
+    write!(fmt, "{name}")?;
+    fmt.pop_label();
+    fmt.pop_label();
+    Ok(())
+}
+
+/// Render the list of newly tracked bookmarks for a remote.
+fn render_tracked_bookmarks(
+    fmt: &mut dyn Formatter,
+    bookmarks: &[String],
+    remote: &str,
+) -> std::io::Result<()> {
+    write!(fmt, "Tracked {} bookmark(s) on {remote}: ", bookmarks.len())?;
+    for (i, name) in bookmarks.iter().enumerate() {
+        if i > 0 {
+            write!(fmt, ", ")?;
+        }
+        write_bookmark(fmt, name)?;
+    }
+    writeln!(fmt)
+}
+
+/// Render per-bookmark push results for Phase 1.
+fn render_push_statuses(
+    fmt: &mut dyn Formatter,
+    statuses: &[BookmarkPushStatus],
+) -> std::io::Result<()> {
+    for entry in statuses {
+        write!(fmt, "  ")?;
+        write_bookmark(fmt, &entry.name)?;
+        match entry.status {
+            PushStatus::Pushed => {
+                fmt.push_label("spice");
+                fmt.push_label("action_created");
+                writeln!(fmt, ": pushed")?;
+                fmt.pop_label();
+                fmt.pop_label();
+            }
+            PushStatus::UpToDate => {
+                fmt.push_label("spice");
+                fmt.push_label("action_unchanged");
+                writeln!(fmt, ": up to date")?;
+                fmt.pop_label();
+                fmt.pop_label();
+            }
+            PushStatus::Skipped => {
+                fmt.push_label("spice");
+                fmt.push_label("action_retargeted");
+                writeln!(fmt, ": skipped (not pushed)")?;
+                fmt.pop_label();
+                fmt.pop_label();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Column widths for aligning rows in [`render_summary`].
+struct SummaryWidths {
+    bookmark: usize,
+    status: usize,
+    action: usize,
+}
+
+/// Render a single aligned row in the stack submit summary.
+fn render_summary_row(
+    fmt: &mut dyn Formatter,
+    outcome: &SubmitOutcome,
+    widths: &SummaryWidths,
+    mode: OutputMode,
+) -> std::io::Result<()> {
+    let bookmark_pad = widths
+        .bookmark
+        .saturating_sub(outcome.bookmark.chars().count());
+    let status_pad = widths
+        .status
+        .saturating_sub(status_badge_text(outcome.status).len());
+    let action_label = outcome.action.label();
+    let action_pad = widths.action.saturating_sub(action_label.len());
+
+    write!(fmt, "  ")?;
+    write_bookmark(fmt, &outcome.bookmark)?;
+    write!(fmt, "{:bookmark_pad$}  ", "")?;
+
+    fmt.push_label("spice");
+    render_status_pill(fmt, outcome.status, mode)?;
+    write!(fmt, "{:status_pad$}  ", "")?;
+
+    fmt.push_label(outcome.action.color_label());
+    write!(fmt, "{action_label}")?;
+    fmt.pop_label();
+    write!(fmt, "{:action_pad$}  ", "")?;
+
+    if let Some(url) = &outcome.url {
+        let link_text = outcome.link_label.as_deref().unwrap_or(&outcome.cr_id);
+        write_hyperlink(fmt, url, link_text, mode)?;
+    } else {
+        fmt.push_label("cr_id");
+        write!(fmt, "#{}", outcome.cr_id)?;
+        fmt.pop_label();
+    }
+    fmt.pop_label();
+    writeln!(fmt)
+}
+
+/// Render the end-of-run stack summary with aligned columns.
+///
+/// Column padding is computed from visible character counts so ANSI color
+/// codes and OSC 8 escape sequences never break alignment.
+fn render_summary(
+    fmt: &mut dyn Formatter,
+    outcomes: &[SubmitOutcome],
+    mode: OutputMode,
+) -> std::io::Result<()> {
+    if outcomes.is_empty() {
+        return Ok(());
+    }
+
+    writeln!(fmt)?;
+    write_heading(fmt, "Summary:")?;
+    writeln!(fmt)?;
+
+    let widths = SummaryWidths {
+        bookmark: outcomes
+            .iter()
+            .map(|o| o.bookmark.chars().count())
+            .max()
+            .unwrap_or(0),
+        status: outcomes
+            .iter()
+            .map(|o| status_badge_text(o.status).len())
+            .max()
+            .unwrap_or(0),
+        action: outcomes
+            .iter()
+            .map(|o| o.action.label().len())
+            .max()
+            .unwrap_or(0),
+    };
+
+    for outcome in outcomes {
+        render_summary_row(fmt, outcome, &widths, mode)?;
+    }
+
+    Ok(())
+}
+
+/// Write an indented `"  <bookmark> -> <base>: "` prefix.
+fn write_bookmark_arrow(
+    fmt: &mut dyn Formatter,
+    bookmark: &str,
+    base: &str,
+) -> std::io::Result<()> {
+    write!(fmt, "  ")?;
+    write_bookmark(fmt, bookmark)?;
+    write!(fmt, " -> ")?;
+    write_bookmark(fmt, base)?;
+    write!(fmt, ": ")
+}
+
 /// Post stack-trace comments on all change requests concurrently.
+///
+/// Returns the number of change requests whose comments were updated and a
+/// map of live display info keyed by bookmark name from the batch forge query.
 async fn post_stack_comments(
     forge: &dyn Forge,
     graph: &BookmarkGraph<'_>,
     state: &mut ChangeRequests,
     trunk_name: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(usize, HashMap<String, CrDisplayInfo>), Box<dyn std::error::Error>> {
     // Fetch the current remote state for each bookmark in the graph, and use it to build the live
     // data.
     let cr_entries: Vec<_> = state.iter().collect();
@@ -575,11 +1001,19 @@ async fn post_stack_comments(
     // Build the live data for each change request.
     // This is used to display the PR title, and status to the comment in the change request.
     let mut live_cr_data: BTreeMap<String, LiveCrData> = BTreeMap::new();
-    for (result, (_, meta)) in results.into_iter().zip(&cr_entries) {
-        if let Ok(cr) = result
-            && let Some(source_branch) = meta.source_branch()
-        {
-            {
+    let mut live_display: HashMap<String, CrDisplayInfo> = HashMap::new();
+    for (result, (bookmark, meta)) in results.into_iter().zip(&cr_entries) {
+        if let Ok(cr) = result {
+            live_display.insert(
+                bookmark.to_string(),
+                CrDisplayInfo {
+                    id: cr.id(),
+                    link_label: cr.link_label(),
+                    url: cr.url().to_string(),
+                    status: cr.status(),
+                },
+            );
+            if let Some(source_branch) = meta.source_branch() {
                 live_cr_data.insert(
                     source_branch.to_string(),
                     LiveCrData {
@@ -629,7 +1063,7 @@ async fn post_stack_comments(
         state.set(name.clone(), updated_meta);
     }
 
-    Ok(())
+    Ok((comment_tasks.len(), live_display))
 }
 
 /// Look up an existing change request for a bookmark.
@@ -1331,5 +1765,156 @@ mod tests {
         let forge_meta = ForgeMeta { forge: None };
         let result = resolve_base_bookmark(&Some(forge_meta), &ascendants, "main");
         assert!(matches!(result, ResolvedBaseBookmark::NeedUserInput));
+    }
+
+    // -- submit output formatting tests --------------------------------------
+
+    fn render_plain(
+        render: impl FnOnce(&mut dyn jj_cli::formatter::Formatter) -> std::io::Result<()>,
+    ) -> String {
+        let factory = jj_cli::formatter::FormatterFactory::plain_text();
+        let mut buf = Vec::new();
+        {
+            let mut fmt = factory.new_formatter(&mut buf);
+            render(&mut *fmt).unwrap();
+        }
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn render_tracked_bookmarks_lists_all_names() {
+        let out = render_plain(|fmt| {
+            super::render_tracked_bookmarks(
+                fmt,
+                &["feat/a".to_string(), "feat/b".to_string()],
+                "origin",
+            )
+        });
+        assert_eq!(out, "Tracked 2 bookmark(s) on origin: feat/a, feat/b\n");
+    }
+
+    #[test]
+    fn render_push_statuses_formats_all_states() {
+        let statuses = vec![
+            super::BookmarkPushStatus {
+                name: "feat/a".to_string(),
+                status: super::PushStatus::Pushed,
+            },
+            super::BookmarkPushStatus {
+                name: "feat/b".to_string(),
+                status: super::PushStatus::UpToDate,
+            },
+            super::BookmarkPushStatus {
+                name: "feat/c".to_string(),
+                status: super::PushStatus::Skipped,
+            },
+        ];
+        let out = render_plain(|fmt| super::render_push_statuses(fmt, &statuses));
+        assert_eq!(
+            out,
+            "  feat/a: pushed\n  feat/b: up to date\n  feat/c: skipped (not pushed)\n"
+        );
+    }
+
+    #[test]
+    fn render_summary_empty_writes_nothing() {
+        let out = render_plain(|fmt| {
+            super::render_summary(fmt, &[], crate::commands::env::OutputMode::Classic)
+        });
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    fn render_summary_classic_aligns_columns_and_falls_back_to_id() {
+        let outcomes = vec![
+            super::SubmitOutcome {
+                bookmark: "feat/a".to_string(),
+                action: super::SubmitAction::Created,
+                cr_id: "101".to_string(),
+                link_label: Some("o/r#101".to_string()),
+                url: Some("https://github.com/o/r/pull/101".to_string()),
+                status: Some(jj_spice_lib::forge::ChangeStatus::Draft),
+            },
+            super::SubmitOutcome {
+                bookmark: "feat/longer-name".to_string(),
+                action: super::SubmitAction::Retargeted,
+                cr_id: "102".to_string(),
+                link_label: Some("o/r#102".to_string()),
+                url: Some("https://github.com/o/r/pull/102".to_string()),
+                status: Some(jj_spice_lib::forge::ChangeStatus::Open),
+            },
+            super::SubmitOutcome {
+                bookmark: "feat/c".to_string(),
+                action: super::SubmitAction::UpToDate,
+                cr_id: "103".to_string(),
+                link_label: None,
+                url: None,
+                status: None,
+            },
+        ];
+
+        let out = render_plain(|fmt| {
+            super::render_summary(fmt, &outcomes, crate::commands::env::OutputMode::Classic)
+        });
+        assert_eq!(
+            out,
+            concat!(
+                "\nSummary:\n",
+                "  feat/a            [Draft]  Created     o/r#101 (https://github.com/o/r/pull/101)\n",
+                "  feat/longer-name  [Open]   Retargeted  o/r#102 (https://github.com/o/r/pull/102)\n",
+                "  feat/c            [?]      Up to date  #103\n",
+            )
+        );
+    }
+
+    #[test]
+    fn render_summary_modern_uses_powerline_pills() {
+        use crate::commands::format::{PILL_LEFT_MODERN, PILL_RIGHT_MODERN};
+
+        let outcomes = vec![super::SubmitOutcome {
+            bookmark: "feat/a".to_string(),
+            action: super::SubmitAction::Created,
+            cr_id: "10".to_string(),
+            link_label: Some("o/r#10".to_string()),
+            url: Some("https://github.com/o/r/pull/10".to_string()),
+            status: Some(jj_spice_lib::forge::ChangeStatus::Open),
+        }];
+
+        let out = render_plain(|fmt| {
+            super::render_summary(fmt, &outcomes, crate::commands::env::OutputMode::Modern)
+        });
+        assert_eq!(
+            out,
+            format!(
+                "\nSummary:\n  feat/a  {PILL_LEFT_MODERN} Open {PILL_RIGHT_MODERN}  Created  o/r#10 (https://github.com/o/r/pull/10)\n"
+            )
+        );
+    }
+
+    #[test]
+    fn submit_outcome_apply_live_info_populates_fields() {
+        let mut outcome = super::SubmitOutcome {
+            bookmark: "feat/a".to_string(),
+            action: super::SubmitAction::UpToDate,
+            cr_id: "10".to_string(),
+            link_label: None,
+            url: None,
+            status: None,
+        };
+        outcome.apply_live_info(&super::CrDisplayInfo {
+            id: "10".to_string(),
+            link_label: "o/r#10".to_string(),
+            url: "https://github.com/o/r/pull/10".to_string(),
+            status: jj_spice_lib::forge::ChangeStatus::Open,
+        });
+        assert_eq!(outcome.link_label.as_deref(), Some("o/r#10"));
+        assert_eq!(
+            outcome.url.as_deref(),
+            Some("https://github.com/o/r/pull/10")
+        );
+        assert_eq!(
+            outcome.status,
+            Some(jj_spice_lib::forge::ChangeStatus::Open)
+        );
     }
 }

@@ -4,6 +4,8 @@ pub mod cli;
 mod completion;
 /// Shared environment bootstrapped from the jj config and workspace.
 pub(crate) mod env;
+/// Shared terminal formatting helpers (colors, status pills, hyperlinks).
+pub(crate) mod format;
 /// `util install-aliases` command implementation.
 mod install_aliases;
 /// `stack clean` command implementation.
