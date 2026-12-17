@@ -121,14 +121,7 @@ pub async fn run(
                         .await
                         .map_err(|e| e as Box<dyn std::error::Error>)?;
 
-                    // Retargeting the base branch should not change the comment ID.
-                    // Set the comment ID with the one from the existing CR.
-                    let mut new_forge_meta = cr.to_forge_meta();
-                    if let Some(comment_id) = forge_meta.comment_id() {
-                        new_forge_meta.set_comment_id(comment_id);
-                    }
-
-                    state.set(meta.name.clone(), new_forge_meta);
+                    state.set(meta.name.clone(), cr.to_forge_meta());
                     writeln!(
                         env.ui.stdout_formatter(),
                         "Base branch has been retargeted to {}, updating change request: {}",

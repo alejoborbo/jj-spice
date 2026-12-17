@@ -3,6 +3,7 @@ use std::fmt;
 use reqwest::Client;
 use serde::Deserialize;
 
+use crate::comments::is_managed_comment;
 use crate::forge::{
     BoxFuture, ChangeRequest, ChangeStatus, CreateParams, Forge, ForgeResult, ForgeResults,
 };
@@ -109,6 +110,18 @@ struct MergeRequestResponse {
 #[derive(Debug, Deserialize)]
 struct NoteResponse {
     id: u64,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    system: bool,
+}
+
+/// Find the ID of an existing non-system `jj-spice` note, if any.
+fn find_managed_note_id(notes: &[NoteResponse]) -> Option<u64> {
+    notes
+        .iter()
+        .find(|n| !n.system && is_managed_comment(&n.body))
+        .map(|n| n.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +235,30 @@ impl GitLabForge {
         }
     }
 
+    /// Look up an existing non-system `jj-spice` note on an MR.
+    async fn fetch_managed_note_id(
+        &self,
+        iid: u64,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+        // shortcut: lists first 100 notes only, add Link pagination if MRs exceed 100 notes
+        let list_url = self.project_url(&format!("merge_requests/{iid}/notes"));
+        let resp = self
+            .client
+            .get(&list_url)
+            .header("PRIVATE-TOKEN", &self.token)
+            .query(&[("per_page", "100")])
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let msg = resp.text().await.unwrap_or_default();
+            return Err(format!("GitLab API {status}: {msg}").into());
+        }
+        let notes: Vec<NoteResponse> = resp.json().await.map_err(|e| e.to_string())?;
+        Ok(find_managed_note_id(&notes))
+    }
+
     /// Check a response status and return an error for non-success codes.
     async fn check_response(resp: reqwest::Response) -> Result<reqwest::Response, GitLabError> {
         if resp.status().is_success() {
@@ -240,7 +277,12 @@ impl GitLabForge {
 }
 
 /// Convert an API merge request response into a [`GitLabChangeRequest`].
-fn gitlab_cr_from_mr(mr: &MergeRequestResponse, host: &str, project: &str) -> GitLabChangeRequest {
+fn gitlab_cr_from_mr(
+    mr: &MergeRequestResponse,
+    host: &str,
+    project: &str,
+    comment_id: Option<u64>,
+) -> GitLabChangeRequest {
     let status = match (mr.state.as_str(), mr.draft) {
         ("merged", _) => ChangeStatus::Merged,
         ("closed", _) => ChangeStatus::Closed,
@@ -259,7 +301,7 @@ fn gitlab_cr_from_mr(mr: &MergeRequestResponse, host: &str, project: &str) -> Gi
         } else {
             None
         },
-        comment_id: None,
+        comment_id,
     };
 
     GitLabChangeRequest {
@@ -310,8 +352,10 @@ impl Forge for GitLabForge {
                 .json()
                 .await
                 .map_err(GitLabError::api("deserialize create MR response"))?;
-            Ok(Box::new(gitlab_cr_from_mr(&mr, &self.host, &self.project))
-                as Box<dyn ChangeRequest>)
+            Ok(
+                Box::new(gitlab_cr_from_mr(&mr, &self.host, &self.project, None))
+                    as Box<dyn ChangeRequest>,
+            )
         })
     }
 
@@ -333,8 +377,12 @@ impl Forge for GitLabForge {
                 .json()
                 .await
                 .map_err(GitLabError::api(format!("deserialize MR !{}", gl.iid)))?;
-            Ok(Box::new(gitlab_cr_from_mr(&mr, &self.host, &self.project))
-                as Box<dyn ChangeRequest>)
+            Ok(Box::new(gitlab_cr_from_mr(
+                &mr,
+                &self.host,
+                &self.project,
+                gl.comment_id,
+            )) as Box<dyn ChangeRequest>)
         })
     }
 
@@ -372,7 +420,7 @@ impl Forge for GitLabForge {
             Ok(mrs
                 .iter()
                 .map(|mr| {
-                    Box::new(gitlab_cr_from_mr(mr, &self.host, &self.project))
+                    Box::new(gitlab_cr_from_mr(mr, &self.host, &self.project, None))
                         as Box<dyn ChangeRequest>
                 })
                 .collect())
@@ -414,8 +462,12 @@ impl Forge for GitLabForge {
                 "deserialize update MR !{}",
                 gl.iid
             )))?;
-            Ok(Box::new(gitlab_cr_from_mr(&mr, &self.host, &self.project))
-                as Box<dyn ChangeRequest>)
+            Ok(Box::new(gitlab_cr_from_mr(
+                &mr,
+                &self.host,
+                &self.project,
+                gl.comment_id,
+            )) as Box<dyn ChangeRequest>)
         })
     }
 
@@ -446,8 +498,12 @@ impl Forge for GitLabForge {
                 "deserialize update_base MR !{}",
                 gl.iid
             )))?;
-            Ok(Box::new(gitlab_cr_from_mr(&mr, &self.host, &self.project))
-                as Box<dyn ChangeRequest>)
+            Ok(Box::new(gitlab_cr_from_mr(
+                &mr,
+                &self.host,
+                &self.project,
+                gl.comment_id,
+            )) as Box<dyn ChangeRequest>)
         })
     }
 
@@ -474,8 +530,12 @@ impl Forge for GitLabForge {
                 "deserialize close MR !{}",
                 gl.iid
             )))?;
-            Ok(Box::new(gitlab_cr_from_mr(&mr, &self.host, &self.project))
-                as Box<dyn ChangeRequest>)
+            Ok(Box::new(gitlab_cr_from_mr(
+                &mr,
+                &self.host,
+                &self.project,
+                gl.comment_id,
+            )) as Box<dyn ChangeRequest>)
         })
     }
 
@@ -487,8 +547,12 @@ impl Forge for GitLabForge {
         Box::pin(async move {
             let gl = Self::extract_meta(meta)?;
 
-            // If a comment ID is present, update the existing note.
-            if let Some(note_id) = gl.comment_id {
+            let existing_id = match gl.comment_id {
+                Some(id) => Some(id),
+                None => self.fetch_managed_note_id(gl.iid).await?,
+            };
+
+            if let Some(note_id) = existing_id {
                 let url = self.project_url(&format!("merge_requests/{}/notes/{note_id}", gl.iid));
 
                 let resp = self
@@ -569,7 +633,7 @@ mod tests {
             source_project_id: 1,
             target_project_id: 1,
         };
-        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p");
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", None);
         assert_eq!(cr.status, ChangeStatus::Merged);
     }
 
@@ -588,7 +652,7 @@ mod tests {
             source_project_id: 1,
             target_project_id: 1,
         };
-        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p");
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", None);
         assert_eq!(cr.status, ChangeStatus::Draft);
     }
 
@@ -607,7 +671,7 @@ mod tests {
             source_project_id: 1,
             target_project_id: 1,
         };
-        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p");
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", None);
         assert_eq!(cr.status, ChangeStatus::Open);
     }
 
@@ -626,7 +690,7 @@ mod tests {
             source_project_id: 1,
             target_project_id: 1,
         };
-        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p");
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", None);
         assert_eq!(cr.status, ChangeStatus::Closed);
     }
 
@@ -645,7 +709,7 @@ mod tests {
             source_project_id: 1,
             target_project_id: 1,
         };
-        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p");
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", None);
         assert_eq!(cr.id(), "!42");
     }
 
@@ -664,7 +728,7 @@ mod tests {
             source_project_id: 1,
             target_project_id: 1,
         };
-        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p");
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", None);
         assert_eq!(cr.link_label(), "gitlab.com:g/p!42");
     }
 
@@ -683,7 +747,7 @@ mod tests {
             source_project_id: 1,
             target_project_id: 1,
         };
-        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p");
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", None);
         let meta = cr.to_forge_meta();
         let gl = GitLabForge::extract_meta(&meta).unwrap();
         assert_eq!(gl.iid, 7);
@@ -706,7 +770,7 @@ mod tests {
             source_project_id: 99,
             target_project_id: 1,
         };
-        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p");
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", None);
         assert_eq!(cr.meta.source_project_id, Some(99));
     }
 
@@ -725,7 +789,51 @@ mod tests {
             source_project_id: 1,
             target_project_id: 1,
         };
-        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p");
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", None);
         assert_eq!(cr.meta.source_project_id, None);
+    }
+
+    #[test]
+    fn gitlab_cr_from_mr_preserves_comment_id() {
+        let mr = MergeRequestResponse {
+            id: 100,
+            iid: 7,
+            title: "feat".into(),
+            description: None,
+            state: "opened".into(),
+            draft: false,
+            web_url: "url".into(),
+            source_branch: "feat".into(),
+            target_branch: "main".into(),
+            source_project_id: 1,
+            target_project_id: 1,
+        };
+        let cr = gitlab_cr_from_mr(&mr, "gitlab.com", "g/p", Some(4242));
+        assert_eq!(cr.to_forge_meta().comment_id(), Some(4242));
+    }
+
+    #[test]
+    fn find_managed_note_id_skips_system_and_unrelated_notes() {
+        let managed_body = "stack\n<sub>Change managed by <a href=\"https://github.com/alejoborbo/jj-spice\">jj-spice</a>.</sub>";
+        let notes = vec![
+            NoteResponse {
+                id: 1,
+                body: "LGTM".into(),
+                system: false,
+            },
+            NoteResponse {
+                id: 2,
+                body: managed_body.into(),
+                system: true,
+            },
+            NoteResponse {
+                id: 3,
+                body: managed_body.into(),
+                system: false,
+            },
+        ];
+
+        assert_eq!(find_managed_note_id(&notes), Some(3));
+        assert_eq!(find_managed_note_id(&notes[..2]), None);
     }
 }
