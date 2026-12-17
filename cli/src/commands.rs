@@ -10,6 +10,8 @@ mod install_aliases;
 mod stack_clean;
 /// `stack log` command implementation.
 mod stack_log;
+/// `stack navigate` command implementation.
+mod stack_navigate;
 /// `stack submit` command implementation.
 pub mod stack_submit;
 /// `stack sync` command implementation.
@@ -74,6 +76,12 @@ pub(crate) fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     env.ui.finalize_pager();
                     result
                 }
+                StackCommand::Navigate(navigate_args) => rt.block_on(stack_navigate::run(
+                    &navigate_args,
+                    &global_args,
+                    &mut env,
+                    &trunk,
+                )),
                 StackCommand::Submit(submit_args) => {
                     let head = env
                         .resolve_single_rev(&RevisionArg::AT)
