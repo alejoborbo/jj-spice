@@ -15,6 +15,11 @@ const MANAGED_BY_HTML: &str = formatcp!(
     JJ_SPICE_URL
 );
 
+/// Return `true` if `body` is a stack-trace comment managed by `jj-spice`.
+pub fn is_managed_comment(body: &str) -> bool {
+    body.contains(MANAGED_BY_HTML.trim())
+}
+
 /// Node symbol used for every bookmark in the graph.
 const NODE_SYMBOL: &str = "○";
 
@@ -705,5 +710,12 @@ mod tests {
         assert!(output.ends_with(
             "Change managed by <a href=\"https://github.com/alejoborbo/jj-spice\">jj-spice</a>.</sub>"
         ));
+        assert!(is_managed_comment(&output));
+    }
+
+    #[test]
+    fn is_managed_comment_rejects_unrelated_body() {
+        assert!(!is_managed_comment("LGTM!"));
+        assert!(!is_managed_comment("Mentioning jj-spice in passing"));
     }
 }

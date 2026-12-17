@@ -7,6 +7,7 @@ use octocrab::models::pulls::PullRequest;
 use octocrab::models::{CommentId, IssueState};
 use url::Url;
 
+use crate::comments::is_managed_comment;
 use crate::forge::{
     BoxFuture, ChangeRequest, ChangeStatus, CreateParams, Forge, ForgeResult, ForgeResults,
 };
@@ -163,7 +164,11 @@ struct GraphQlRepo {
 }
 
 /// Convert a GraphQL pull request to a [`GitHubChangeRequest`].
-fn graphql_pr_to_cr(pr: &GraphQlPullRequest, host: &str) -> GitHubChangeRequest {
+fn graphql_pr_to_cr(
+    pr: &GraphQlPullRequest,
+    host: &str,
+    comment_id: Option<u64>,
+) -> GitHubChangeRequest {
     let status = match (pr.state.as_str(), pr.is_draft) {
         ("MERGED", _) => ChangeStatus::Merged,
         ("CLOSED", _) => ChangeStatus::Closed,
@@ -186,7 +191,7 @@ fn graphql_pr_to_cr(pr: &GraphQlPullRequest, host: &str) -> GitHubChangeRequest 
             .map(|r| r.name_with_owner.clone())
             .unwrap_or_default(),
         graphql_id: String::new(),
-        comment_id: None,
+        comment_id,
     };
 
     GitHubChangeRequest {
@@ -314,6 +319,30 @@ impl GitHubForge {
         }
     }
 
+    /// Look up an existing `jj-spice` managed comment on a PR.
+    async fn fetch_managed_comment_id(
+        &self,
+        pr_number: u64,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+        let page = self
+            .client
+            .issues(&self.owner, &self.repo)
+            .list_comments(pr_number)
+            .per_page(100)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let comments = self
+            .client
+            .all_pages(page)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(comments
+            .iter()
+            .find(|c| c.body.as_deref().is_some_and(is_managed_comment))
+            .map(|c| c.id.0))
+    }
+
     /// Format a branch reference for the GitHub API `head` parameter.
     ///
     /// GitHub requires `"owner:branch"` format for pull request head filters.
@@ -329,7 +358,7 @@ impl GitHubForge {
 }
 
 /// Build a [`GitHubChangeRequest`] from an octocrab [`PullRequest`] response.
-fn github_cr_from_pr(pr: &PullRequest, host: &str) -> GitHubChangeRequest {
+fn github_cr_from_pr(pr: &PullRequest, host: &str, comment_id: Option<u64>) -> GitHubChangeRequest {
     let status = match (&pr.state, pr.merged_at.is_some(), pr.draft) {
         (_, true, _) => ChangeStatus::Merged,
         (Some(IssueState::Closed), false, _) => ChangeStatus::Closed,
@@ -354,7 +383,7 @@ fn github_cr_from_pr(pr: &PullRequest, host: &str) -> GitHubChangeRequest {
             .and_then(|r| r.full_name.clone())
             .unwrap_or_default(),
         graphql_id: String::new(),
-        comment_id: None,
+        comment_id,
     };
 
     GitHubChangeRequest {
@@ -387,7 +416,7 @@ impl Forge for GitHubForge {
                 .body::<String>(params.body.map(String::from));
 
             let pr = builder.send().await.map_err(GitHubError::Api)?;
-            Ok(Box::new(github_cr_from_pr(&pr, &self.host)) as Box<dyn ChangeRequest>)
+            Ok(Box::new(github_cr_from_pr(&pr, &self.host, None)) as Box<dyn ChangeRequest>)
         })
     }
 
@@ -400,7 +429,8 @@ impl Forge for GitHubForge {
                 .get(gh.number)
                 .await
                 .map_err(GitHubError::Api)?;
-            Ok(Box::new(github_cr_from_pr(&pr, &self.host)) as Box<dyn ChangeRequest>)
+            Ok(Box::new(github_cr_from_pr(&pr, &self.host, gh.comment_id))
+                as Box<dyn ChangeRequest>)
         })
     }
 
@@ -433,7 +463,9 @@ impl Forge for GitHubForge {
 
             Ok(all_prs
                 .iter()
-                .map(|pr| Box::new(github_cr_from_pr(pr, &self.host)) as Box<dyn ChangeRequest>)
+                .map(|pr| {
+                    Box::new(github_cr_from_pr(pr, &self.host, None)) as Box<dyn ChangeRequest>
+                })
                 .collect())
         })
     }
@@ -457,7 +489,8 @@ impl Forge for GitHubForge {
             }
 
             let pr = builder.send().await.map_err(GitHubError::Api)?;
-            Ok(Box::new(github_cr_from_pr(&pr, &self.host)) as Box<dyn ChangeRequest>)
+            Ok(Box::new(github_cr_from_pr(&pr, &self.host, gh.comment_id))
+                as Box<dyn ChangeRequest>)
         })
     }
 
@@ -476,7 +509,8 @@ impl Forge for GitHubForge {
                 .send()
                 .await
                 .map_err(GitHubError::Api)?;
-            Ok(Box::new(github_cr_from_pr(&pr, &self.host)) as Box<dyn ChangeRequest>)
+            Ok(Box::new(github_cr_from_pr(&pr, &self.host, gh.comment_id))
+                as Box<dyn ChangeRequest>)
         })
     }
 
@@ -489,8 +523,12 @@ impl Forge for GitHubForge {
             let gh = Self::extract_meta(meta)?;
             let issues_handler = self.client.issues(&self.owner, &self.repo);
 
-            // If a comment ID is present, update the comment.
-            if let Some(comment_id) = gh.comment_id {
+            let existing_id = match gh.comment_id {
+                Some(id) => Some(id),
+                None => self.fetch_managed_comment_id(gh.number).await?,
+            };
+
+            if let Some(comment_id) = existing_id {
                 issues_handler
                     .update_comment(CommentId(comment_id), comment)
                     .await
@@ -518,7 +556,8 @@ impl Forge for GitHubForge {
                 .send()
                 .await
                 .map_err(GitHubError::Api)?;
-            Ok(Box::new(github_cr_from_pr(&pr, &self.host)) as Box<dyn ChangeRequest>)
+            Ok(Box::new(github_cr_from_pr(&pr, &self.host, gh.comment_id))
+                as Box<dyn ChangeRequest>)
         })
     }
 
@@ -638,7 +677,11 @@ impl Forge for GitHubForge {
                         }
                         Some(value) => {
                             match serde_json::from_value::<GraphQlPullRequest>(value.clone()) {
-                                Ok(pr) => Ok(Box::new(graphql_pr_to_cr(&pr, &self.host))
+                                Ok(pr) => Ok(Box::new(graphql_pr_to_cr(
+                                    &pr,
+                                    &self.host,
+                                    metas[i].comment_id(),
+                                ))
                                     as Box<dyn ChangeRequest>),
                                 Err(e) => {
                                     Err(format!("failed to parse PR #{}: {e}", numbers[num_idx])
@@ -1258,12 +1301,16 @@ mod tests {
 
     /// Minimal GitHub issue-comment JSON matching octocrab's `Comment` struct.
     fn comment_json(id: u64) -> serde_json::Value {
+        comment_json_with_body(id, "stack trace")
+    }
+
+    fn comment_json_with_body(id: u64, body: &str) -> serde_json::Value {
         json!({
             "id": id,
             "node_id": format!("IC_{id}"),
             "url": format!("https://api.github.com/repos/{OWNER}/{REPO}/issues/comments/{id}"),
             "html_url": format!("https://github.com/{OWNER}/{REPO}/issues/42#issuecomment-{id}"),
-            "body": "stack trace",
+            "body": body,
             "author_association": "MEMBER",
             "user": {
                 "login": "bot",
@@ -1292,6 +1339,11 @@ mod tests {
     #[tokio::test]
     async fn create_comment_when_no_comment_id() {
         let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/{OWNER}/{REPO}/issues/42/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&mock_server)
+            .await;
         Mock::given(method("POST"))
             .and(path(format!("/repos/{OWNER}/{REPO}/issues/42/comments")))
             .respond_with(ResponseTemplate::new(201).set_body_json(comment_json(555)))
@@ -1306,6 +1358,86 @@ mod tests {
             .unwrap();
 
         assert_eq!(id, 555);
+    }
+
+    #[tokio::test]
+    async fn update_or_create_comment_recovers_managed_comment_when_id_missing() {
+        let mock_server = MockServer::start().await;
+        let managed_body = "stack\n<sub>Change managed by <a href=\"https://github.com/alejoborbo/jj-spice\">jj-spice</a>.</sub>";
+
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/{OWNER}/{REPO}/issues/42/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                comment_json_with_body(100, "LGTM"),
+                comment_json_with_body(777, managed_body),
+            ])))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/repos/{OWNER}/{REPO}/issues/comments/777")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comment_json(777)))
+            .mount(&mock_server)
+            .await;
+
+        let forge = mock_forge(&mock_server.uri());
+        let meta = github_meta_with_comment(42, None);
+        let id = forge
+            .update_or_create_comment(&meta, "updated stack trace")
+            .await
+            .unwrap();
+
+        assert_eq!(id, 777);
+    }
+
+    #[tokio::test]
+    async fn preserves_comment_id_across_metadata_operations() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/{OWNER}/{REPO}/pulls/42")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(pr_json(42, "open", false, false)),
+            )
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(format!("/repos/{OWNER}/{REPO}/pulls/42")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(pr_json(42, "open", false, false)),
+            )
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "repository": {
+                        "pr0": graphql_pr_node(42, "OPEN", false)
+                    }
+                }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let forge = mock_forge(&mock_server.uri());
+        let meta = github_meta_with_comment(42, Some(888));
+
+        let got = forge.get(&meta).await.unwrap();
+        assert_eq!(got.to_forge_meta().comment_id(), Some(888));
+
+        let updated = forge.update(&meta, Some("new title"), None).await.unwrap();
+        assert_eq!(updated.to_forge_meta().comment_id(), Some(888));
+
+        let retargeted = forge.update_base(&meta, "develop").await.unwrap();
+        assert_eq!(retargeted.to_forge_meta().comment_id(), Some(888));
+
+        let closed = forge.close(&meta).await.unwrap();
+        assert_eq!(closed.to_forge_meta().comment_id(), Some(888));
+
+        let batch = forge.get_batch(vec![&meta]).await;
+        assert_eq!(
+            batch[0].as_ref().unwrap().to_forge_meta().comment_id(),
+            Some(888)
+        );
     }
 
     #[tokio::test]
@@ -1340,6 +1472,11 @@ mod tests {
     #[tokio::test]
     async fn create_comment_propagates_api_error() {
         let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/{OWNER}/{REPO}/issues/42/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&mock_server)
+            .await;
         Mock::given(method("POST"))
             .and(path(format!("/repos/{OWNER}/{REPO}/issues/42/comments")))
             .respond_with(ResponseTemplate::new(404).set_body_json(json!({
